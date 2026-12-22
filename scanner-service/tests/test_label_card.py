@@ -36,6 +36,7 @@ from integrations.telegram_bot import (
     _can_update_wine,
     _cb,
     _clean_wine_data,
+    _committed_scan_markup,
     _merge_stored_references,
     _needs_references,
     _safe_edit,
@@ -2828,6 +2829,13 @@ async def test_add_to_cellar_keeps_tasting_notes():
     assert ADD_ANOTHER_PHOTO in labels
     assert ADD_PHOTO_INFO in labels
     assert not any(t == DRANK_THIS_LABEL for t in labels)
+    undo = next(
+        b.callback_data
+        for row in query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        for b in row if "Undo" in b.text
+    )
+    assert "a:ua," in undo
+    assert "a:ul," not in undo
 
 
 @pytest.mark.asyncio
@@ -2944,3 +2952,259 @@ async def test_leave_chooser_cancel_restores_fridge_list():
         for b in row
     ]
     assert any("➖" in t or t.endswith("➖") for t in labels)
+
+
+def _labels_from(markup):
+    if markup is None:
+        return []
+    return [b.text for row in markup.inline_keyboard for b in row]
+
+
+def test_added_committed_markup_undo_is_ua_not_ul():
+    added = _committed_scan_markup(
+        wine_id=5, item_id=3, barcode="_label_1", drank=False,
+    )
+    undo = next(b.callback_data for row in added.inline_keyboard for b in row if "Undo" in b.text)
+    assert "a:ua," in undo
+    assert "a:ul," not in undo
+    drank = _committed_scan_markup(
+        wine_id=5, item_id=3, barcode="_label_1", drank=True,
+    )
+    undo = next(b.callback_data for row in drank.inline_keyboard for b in row if "Undo" in b.text)
+    assert "a:ul," in undo
+    assert "a:ua," not in undo
+
+
+@pytest.mark.asyncio
+async def test_add_undo_keeps_notes_and_does_not_restore():
+    api = MagicMock()
+    api.household_id = 1
+    api.remove_stock.return_value = {
+        "wine_name": "Old Vine Chenin Blanc", "stock_count": 0,
+    }
+    handler = _handler(api)
+    handler._label_cards["4242:7"] = {
+        "grok_data": NOTES, "suffix": "", "pending_key": "_label_1",
+        "wine_id": 5, "item_id": 3, "committed": True, "stock_count": 1,
+        "wine_name": "Old Vine Chenin Blanc",
+    }
+    handler.pending_store["_label_1"] = {
+        "grok_merged": NOTES, "time": time.time(), "photo_data": b"FRONT",
+        "household_id": 1, "barcode": "_label_1", "wine_id": 5, "committed": True,
+    }
+    update, query = _tap(handler, _cb("ua", wine_id=5, item_id=3))
+    await handler._handle_callback(update, MagicMock())
+    api.remove_stock.assert_called_once()
+    assert api.remove_stock.call_args.kwargs.get("reason") == "removed"
+    assert api.remove_stock.call_args.kwargs.get("item_id") == 3
+    text = query.edit_message_text.call_args.args[0]
+    assert "Ripe quince" in text
+    labels = _labels_from(query.edit_message_text.call_args.kwargs.get("reply_markup"))
+    assert not any("Add to cellar" in t for t in labels)
+    assert not any(t == DRANK_THIS_LABEL for t in labels)
+    card = handler._label_cards["4242:7"]
+    assert card.get("undone") is True
+    assert card.get("committed") is True
+
+
+@pytest.mark.asyncio
+async def test_si_keeps_notes_and_back_photo_on_drawer_picker():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_storages.return_value = [
+        {"id": 1, "name": "Fridge", "drawers": 4},
+        {"id": 2, "name": "Cellar", "drawers": 0},
+    ]
+    api.add_stock.return_value = {
+        "item_id": 3, "wine_name": "Old Vine Chenin Blanc", "stock_count": 1,
+    }
+    handler = _handler(api)
+    handler._label_cards["4242:7"] = {
+        "grok_data": NOTES, "suffix": "", "pending_key": "_label_1",
+        "wine_id": 5, "committed": True,
+    }
+    handler.pending_store["_label_1"] = {
+        "grok_merged": NOTES, "time": time.time(), "photo_data": b"FRONT",
+        "household_id": 1, "barcode": "_label_1", "wine_id": 5, "committed": True,
+    }
+    update, query = _tap(handler, _cb("si", wine_id=5, page=1))
+    await handler._handle_callback(update, MagicMock())
+    text = query.edit_message_text.call_args.args[0]
+    assert "Ripe quince" in text
+    assert "Which drawer" in text
+    markup = query.edit_message_text.call_args.kwargs["reply_markup"]
+    labels = _labels_from(markup)
+    assert ADD_ANOTHER_PHOTO in labels
+    callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+    assert any(c.startswith("a:ap,") and "b:_label_1" in c for c in callbacks)
+    undo = next(b.callback_data for row in markup.inline_keyboard for b in row if "Undo" in b.text)
+    assert "a:ua," in undo
+
+
+@pytest.mark.asyncio
+async def test_sd_keeps_notes_instead_of_replacing_the_card():
+    api = MagicMock()
+    api.household_id = 1
+    handler = _handler(api)
+    handler._label_cards["4242:7"] = {
+        "grok_data": NOTES, "suffix": "", "pending_key": "_label_1",
+        "wine_id": 5, "item_id": 3, "committed": True, "stock_count": 1,
+        "wine_name": "Old Vine Chenin Blanc",
+    }
+    handler.pending_store["_label_1"] = {
+        "grok_merged": NOTES, "time": time.time(), "photo_data": b"FRONT",
+        "household_id": 1, "barcode": "_label_1", "wine_id": 5, "committed": True,
+    }
+    update, query = _tap(handler, _cb("sd", item_id=3, row=2, wine_id=5))
+    await handler._handle_callback(update, MagicMock())
+    api.move_item.assert_called_once_with(3, row=2)
+    text = query.edit_message_text.call_args.args[0]
+    assert "Ripe quince" in text
+    assert "Added" in text
+    assert text.strip() != "✅ Placed in drawer 2."
+    labels = _labels_from(query.edit_message_text.call_args.kwargs.get("reply_markup"))
+    assert ADD_ANOTHER_PHOTO in labels
+    undo = next(
+        b.callback_data
+        for row in query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        for b in row if "Undo" in b.text
+    )
+    assert "a:ua," in undo
+
+
+@pytest.mark.asyncio
+async def test_in_repeat_tap_keeps_notes():
+    api = MagicMock()
+    api.household_id = 1
+    handler = _handler(api)
+    handler._label_cards["4242:7"] = {
+        "grok_data": NOTES, "suffix": "", "pending_key": "_label_1",
+        "wine_id": 5, "item_id": 3, "committed": True, "stock_count": 1,
+        "wine_name": "Old Vine Chenin Blanc", "drunk": False,
+    }
+    handler.pending_store["_label_1"] = {
+        "grok_merged": NOTES, "time": time.time(), "photo_data": b"FRONT",
+        "household_id": 1, "barcode": "_label_1", "wine_id": 5, "committed": True,
+    }
+    update, query = _tap(handler, _cb("in", wine_id=5))
+    await handler._handle_callback(update, MagicMock())
+    api.add_stock.assert_not_called()
+    text = query.edit_message_text.call_args.args[0]
+    assert "Ripe quince" in text
+    labels = _labels_from(query.edit_message_text.call_args.kwargs.get("reply_markup"))
+    assert ADD_ANOTHER_PHOTO in labels
+
+
+@pytest.mark.asyncio
+async def test_vote_persists_on_card_for_later_redraw():
+    api = MagicMock()
+    api.household_id = 1
+    handler = _handler(api)
+    body, markup = build_drank_view("Chenin", 0, 99, wine_id=5)
+    handler._label_cards["4242:7"] = {
+        "grok_data": NOTES, "suffix": "", "pending_key": "_label_1",
+        "wine_id": 5, "item_id": 99, "drunk": True, "committed": True,
+        "stock_count": 0, "wine_name": "Chenin",
+    }
+    query = AsyncMock()
+    query.data = _cb("vt", item_id=99, original="up")
+    query.message = MagicMock()
+    query.message.chat_id = 4242
+    query.message.message_id = 7
+    query.message.reply_markup = markup
+    query.message.text_html = body
+    query.message.text = body
+    query.message.set_reaction = AsyncMock()
+    update = MagicMock()
+    update.callback_query = query
+    await handler._handle_callback(update, MagicMock())
+    assert handler._label_cards["4242:7"].get("vote") == "up"
+    status = _status_msg()
+    await handler._paint_enriched_committed_card(
+        status, api, dict(NOTES), dict(handler._label_cards["4242:7"]),
+    )
+    labels = _labels_from(status.edit_text.call_args.kwargs.get("reply_markup"))
+    assert "[\U0001F44D]" in labels
+    text = status.edit_text.call_args.args[0]
+    assert "How was it?" not in text
+
+
+@pytest.mark.asyncio
+async def test_ratings_after_undo_do_not_restore_add_buttons():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = []
+    api.lookup_references.return_value = {
+        "updated": True, "critic_score": 92, "vivino_rating": 4.1,
+    }
+    handler = _handler(api)
+    status_msg = _status_msg()
+    await handler._handle_triage_label(status_msg, dict(LABEL))
+    handler._label_cards["4242:7"]["undone"] = True
+    handler._label_cards["4242:7"]["committed"] = True
+    handler._label_cards["4242:7"]["wine_id"] = 5
+    handler._label_cards["4242:7"]["drunk"] = False
+    await _drain()
+    labels = _labels_from(status_msg.edit_text.call_args.kwargs.get("reply_markup"))
+    assert not any("Add to cellar" in t for t in labels)
+    assert not any(t == DRANK_THIS_LABEL for t in labels)
+
+
+@pytest.mark.asyncio
+async def test_barcode_confirm_saves_card_when_ratings_are_known():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = []
+    api.create_wine.return_value = {"id": 5, "name": "Old Vine Chenin Blanc"}
+    api.list_storages.return_value = [{"name": "Cellar", "drawers": 0}]
+    api.add_stock.return_value = {
+        "item_id": 3, "wine_name": "Old Vine Chenin Blanc", "stock_count": 1,
+    }
+    known = {
+        **NOTES, "critic_score": 92, "vivino_rating": 4.1,
+    }
+    handler = _handler(api)
+    api.lookup_barcode.return_value = []
+    handler.pending_store["1:8411543235217"] = {
+        "grok_merged": known, "time": time.time(), "photo_data": b"FRONT",
+        "household_id": 1, "barcode": "8411543235217",
+    }
+    status_msg = _status_msg()
+    await handler._show_barcode_label_confirm(
+        status_msg, dict(known), "8411543235217", api,
+    )
+    await _drain()
+    api.lookup_references.assert_not_called()
+    card = handler._label_cards["4242:7"]
+    assert card.get("pending_key") == "8411543235217"
+    assert card.get("grok_data", {}).get("description") == "Ripe quince and wet stone."
+    update, query = _grok_query("8411543235217")
+    await handler._handle_callback(update, MagicMock())
+    text = query.edit_message_text.call_args.args[0]
+    assert "Ripe quince" in text
+    markup = query.edit_message_text.call_args.kwargs["reply_markup"]
+    labels = _labels_from(markup)
+    assert ADD_ANOTHER_PHOTO in labels
+    callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+    assert any(c.startswith("a:ap,") and "8411543235217" in c for c in callbacks)
+
+
+@pytest.mark.asyncio
+async def test_committed_card_does_not_intercept_a_new_photo():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = []
+    api.lookup_references.return_value = {"updated": False}
+    handler = _handler(api)
+    status = _status_msg()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    pending_key = next(k for k in handler.pending_store if str(k).startswith("_label_"))
+    handler.pending_store[pending_key]["committed"] = True
+    handler.pending_store[pending_key]["wine_id"] = 5
+    update = MagicMock()
+    update.effective_chat.id = 4242
+    update.message.reply_text = AsyncMock()
+    offered = await handler._maybe_handle_extra_label_photo(update, b"BACK")
+    assert offered is False
+    update.message.reply_text.assert_not_awaited()

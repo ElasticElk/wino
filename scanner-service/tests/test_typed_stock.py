@@ -105,6 +105,7 @@ def _text_update(text):
 def test_parse_typed_stock_this_and_of():
     assert parse_typed_stock("Drank this") == TypedStock("this")
     assert parse_typed_stock("drank it") == TypedStock("this")
+    assert parse_typed_stock("remove this") == TypedStock("this", reason="removed")
     assert parse_typed_stock("remove one") == TypedStock("this", reason="removed")
     assert parse_typed_stock("gedrink") == TypedStock("this")
     assert parse_typed_stock("verwyder een") == TypedStock("this", reason="removed")
@@ -591,3 +592,60 @@ async def test_drank_this_dispatch_does_not_mutate_frozen_update():
     assert fake.callback_query is not None
     assert getattr(update, "callback_query", None) is None
     assert fake.callback_query.data.startswith("a:dk")
+
+
+@pytest.mark.asyncio
+async def test_typed_remove_this_after_scan_does_not_dispatch_dk():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = [CHENIN]
+    api.get_wine_detail.return_value = CHENIN
+    api.remove_stock.return_value = {
+        "wine_name": "Old Vine Chenin Blanc", "stock_count": 0, "item_id": 3,
+    }
+    handler = _handler(api)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": {
+            "name": "Old Vine Chenin Blanc", "producer": "Bosman", "vintage": 2020,
+        },
+        "time": time.time(),
+        "household_id": 1,
+        "barcode": "_label_1",
+        "photo_data": b"jpeg",
+    }
+    handler._dispatch_callback = AsyncMock()
+    update = _text_update("remove this")
+    await handler._maybe_typed_stock(update, MagicMock(), "remove this")
+    handler._dispatch_callback.assert_not_awaited()
+    api.remove_stock.assert_called_once()
+    assert api.remove_stock.call_args.kwargs.get("reason") == "removed"
+
+
+@pytest.mark.asyncio
+async def test_typed_remove_this_after_add_uses_the_committed_wine():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = []
+    api.get_wine_detail.return_value = CHENIN
+    api.remove_stock.return_value = {
+        "wine_name": "Old Vine Chenin Blanc", "stock_count": 0, "item_id": 3,
+    }
+    handler = _handler(api)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": {
+            "name": "Old Vine Chenin Blanc", "producer": "Bosman", "vintage": 2020,
+        },
+        "time": time.time(),
+        "household_id": 1,
+        "barcode": "_label_1",
+        "photo_data": b"jpeg",
+        "wine_id": 9,
+        "committed": True,
+    }
+    handler._dispatch_callback = AsyncMock()
+    update = _text_update("remove this")
+    await handler._maybe_typed_stock(update, MagicMock(), "remove this")
+    handler._dispatch_callback.assert_not_awaited()
+    api.remove_stock.assert_called_once()
+    assert api.remove_stock.call_args.args[0] == 9
+    assert api.remove_stock.call_args.kwargs.get("reason") == "removed"
