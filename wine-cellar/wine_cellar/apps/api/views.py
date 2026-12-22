@@ -196,10 +196,11 @@ def _wine_label(wine):
     return f"{wine.name} {wine.vintage or ''}".strip()
 
 
-def _soft_delete_item(item):
+def _soft_delete_item(item, reason="drank"):
     taken_from = item.storage
     taken_row = item.row
     item.deleted = True
+    item.removal_reason = reason
     item.save()
     return {
         "item_id": item.id,
@@ -211,6 +212,7 @@ def _soft_delete_item(item):
         "row": taken_row,
         "drawers": taken_from.rows if taken_from else 0,
         "action": "removed",
+        "reason": reason,
     }
 
 
@@ -271,9 +273,11 @@ class StockRemoveView(ScannerAPIView):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-        payload = _soft_delete_item(item)
+        reason = serializer.validated_data.get("reason") or "drank"
+        payload = _soft_delete_item(item, reason=reason)
         _refresh_taste(household)
-        queue_club_event(payload["item_id"], request.user.id, "opened")
+        if reason != StorageItem.REASON_REMOVED:
+            queue_club_event(payload["item_id"], request.user.id, "opened")
         return Response(payload)
 
 
@@ -318,6 +322,7 @@ def _restore_item(item, household, *, refresh=True):
         payload["error"] = "too_late"
         return payload, status.HTTP_409_CONFLICT
     item.deleted = False
+    item.removal_reason = None
     item.save()
     if refresh:
         _refresh_taste(household)
@@ -346,8 +351,9 @@ class StockRestoreView(ScannerAPIView):
             return Response(
                 {"error": "Item not found"}, status=status.HTTP_404_NOT_FOUND
             )
+        reason = item.removal_reason
         payload, code = _restore_item(item, household)
-        if code == status.HTTP_200_OK:
+        if code == status.HTTP_200_OK and reason != StorageItem.REASON_REMOVED:
             queue_club_event(item.id, request.user.id, "retracted")
         return Response(payload, status=code)
 
@@ -376,8 +382,9 @@ class StockRestoreLatestView(ScannerAPIView):
                 {"error": "nothing_to_restore", "wine_id": wine_id},
                 status=status.HTTP_409_CONFLICT,
             )
+        reason = item.removal_reason
         payload, code = _restore_item(item, household)
-        if code == status.HTTP_200_OK:
+        if code == status.HTTP_200_OK and reason != StorageItem.REASON_REMOVED:
             queue_club_event(item.id, request.user.id, "retracted")
         return Response(payload, status=code)
 
@@ -477,6 +484,7 @@ class StockBulkView(ScannerAPIView):
                         item.save()
                     else:
                         item.deleted = True
+                        item.removal_reason = StorageItem.REASON_DRANK
                         item.save()
                     snapshots.append(snap)
 
@@ -676,6 +684,7 @@ class StockSetView(ScannerAPIView):
             items = items.order_by("-created")[: abs(diff)]
             for item in items:
                 item.deleted = True
+                item.removal_reason = StorageItem.REASON_REMOVED
                 item.save()
 
         if diff:

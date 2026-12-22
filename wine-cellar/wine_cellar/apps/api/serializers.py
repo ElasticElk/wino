@@ -321,6 +321,11 @@ class StockRemoveSerializer(serializers.Serializer):
     wine_id = serializers.IntegerField(required=False)
     item_id = serializers.IntegerField(required=False)
     storage_name = serializers.CharField(max_length=100, required=False, default="")
+    # Default drank keeps gun OUT, catch-up, and older clients posting a club
+    # open. Pass removed for a stock correction that must not.
+    reason = serializers.ChoiceField(
+        choices=["drank", "removed"], required=False, default="drank",
+    )
 
     def validate(self, data):
         if not data.get("wine_id") and not data.get("item_id"):

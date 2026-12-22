@@ -105,16 +105,21 @@ def _text_update(text):
 def test_parse_typed_stock_this_and_of():
     assert parse_typed_stock("Drank this") == TypedStock("this")
     assert parse_typed_stock("drank it") == TypedStock("this")
-    assert parse_typed_stock("remove one") == TypedStock("this")
+    assert parse_typed_stock("remove this") == TypedStock("this", reason="removed")
+    assert parse_typed_stock("remove one") == TypedStock("this", reason="removed")
     assert parse_typed_stock("gedrink") == TypedStock("this")
-    assert parse_typed_stock("verwyder een") == TypedStock("this")
+    assert parse_typed_stock("verwyder een") == TypedStock("this", reason="removed")
     assert parse_typed_stock("I drank one of my barolos") == TypedStock("of", "barolos")
-    assert parse_typed_stock("Remove one of my barolos") == TypedStock("of", "barolos")
+    assert parse_typed_stock("Remove one of my barolos") == TypedStock(
+        "of", "barolos", reason="removed",
+    )
     assert parse_typed_stock("Ek het een van my barolos gedrink") == TypedStock("of", "barolos")
-    assert parse_typed_stock("Verwyder een van my barolos") == TypedStock("of", "barolos")
+    assert parse_typed_stock("Verwyder een van my barolos") == TypedStock(
+        "of", "barolos", reason="removed",
+    )
     assert parse_typed_stock(
         "Remove one of my barolos from my big fridge",
-    ) == TypedStock("of", "barolos", "big fridge")
+    ) == TypedStock("of", "barolos", "big fridge", reason="removed")
     assert parse_typed_stock(
         "ek het een van my barolos uit die yskas gedrink",
     ) == TypedStock("of", "barolos", "yskas")
@@ -247,14 +252,20 @@ async def _assert_barolo_picks_then_confirm(handler, api, phrase):
     await handler._handle_callback(tap, MagicMock())
     api.remove_stock.assert_not_called()
     confirm = query.edit_message_text.call_args.args[0]
-    assert "Remove 1" in confirm
     assert "Cannubi" in confirm
     confirm_labels = [
         b.text
         for row in query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
         for b in row
     ]
-    assert any("drank it" in t.lower() for t in confirm_labels)
+    removing = "remove" in phrase.lower() or "verwyder" in phrase.lower()
+    if removing:
+        assert "won't log as drunk" in confirm.lower() or "out of stock" in confirm.lower()
+        assert any("just remove" in t.lower() for t in confirm_labels)
+        assert "o:rm" in picked.callback_data
+    else:
+        assert "Remove 1" in confirm
+        assert any("drank it" in t.lower() for t in confirm_labels)
 
 
 @pytest.mark.asyncio
@@ -302,14 +313,14 @@ async def test_typed_remove_one_of_my_unique_wine_confirms_first():
     await handler._unknown_text(update, MagicMock())
     api.remove_stock.assert_not_called()
     text = update.message.reply_text.call_args.args[0]
-    assert "Remove 1" in text
     assert "Chenin" in text
+    assert "won't log as drunk" in text.lower() or "out of stock" in text.lower()
     labels = [
         b.text
         for row in update.message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard
         for b in row
     ]
-    assert any("drank it" in t.lower() for t in labels)
+    assert any("just remove" in t.lower() for t in labels)
 
 
 @pytest.mark.asyncio
@@ -335,6 +346,32 @@ async def test_confirm_yes_removes_from_the_only_storage():
     assert api.remove_stock.call_args.kwargs.get("storage_name") == "Fridge"
     text = query.edit_message_text.call_args.args[0]
     assert "Drank" in text
+    assert api.remove_stock.call_args.kwargs.get("reason") == "drank"
+
+
+@pytest.mark.asyncio
+async def test_confirm_yes_just_remove_passes_reason():
+    api = MagicMock()
+    api.household_id = 1
+    api.get_wine_detail.return_value = CHENIN
+    api.remove_stock.return_value = {
+        "wine_name": "Old Vine Chenin Blanc", "stock_count": 0, "item_id": 3,
+    }
+    handler = _handler(api)
+    query = AsyncMock()
+    query.data = _cb("dy", wine_id=9, original="rm")
+    query.message = MagicMock()
+    query.message.chat_id = 4242
+    query.message.message_id = 7
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_chat.id = 4242
+    await handler._handle_callback(update, MagicMock())
+    api.remove_stock.assert_called_once()
+    assert api.remove_stock.call_args.kwargs.get("reason") == "removed"
+    text = query.edit_message_text.call_args.args[0]
+    assert "Removed" in text
+    assert "How was it?" not in text
 
 
 def test_create_wine_returns_existing_id_on_409():
@@ -372,15 +409,15 @@ async def test_remove_barolos_from_big_fridge_confirms_the_one_there():
     handler._router.handle_text.assert_not_called()
     api.wines_in_stock.assert_called_with(storage_name="Big Fridge")
     text = update.message.reply_text.call_args.args[0]
-    assert "Remove 1" in text
     assert "Terre del Barolo" in text
     assert "I Siglati" not in text
+    assert "won't log as drunk" in text.lower() or "out of stock" in text.lower()
     labels = [
         b.text
         for row in update.message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard
         for b in row
     ]
-    assert any("drank it" in t.lower() for t in labels)
+    assert any("just remove" in t.lower() for t in labels)
 
 
 @pytest.mark.asyncio
@@ -460,14 +497,14 @@ async def test_typed_drink_appellation_only_confirms_single_match():
     await handler._unknown_text(update, MagicMock())
     api.remove_stock.assert_not_called()
     text = update.message.reply_text.call_args.args[0]
-    assert "Remove 1" in text
     assert "I Siglati" in text
+    assert "won't log as drunk" in text.lower() or "out of stock" in text.lower()
     labels = [
         b.text
         for row in update.message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard
         for b in row
     ]
-    assert any("drank it" in t.lower() for t in labels)
+    assert any("just remove" in t.lower() for t in labels)
 
 
 @pytest.mark.asyncio
@@ -555,3 +592,95 @@ async def test_drank_this_dispatch_does_not_mutate_frozen_update():
     assert fake.callback_query is not None
     assert getattr(update, "callback_query", None) is None
     assert fake.callback_query.data.startswith("a:dk")
+
+
+@pytest.mark.asyncio
+async def test_typed_remove_this_after_scan_does_not_dispatch_dk():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = [CHENIN]
+    api.get_wine_detail.return_value = CHENIN
+    api.remove_stock.return_value = {
+        "wine_name": "Old Vine Chenin Blanc", "stock_count": 0, "item_id": 3,
+    }
+    handler = _handler(api)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": {
+            "name": "Old Vine Chenin Blanc", "producer": "Bosman", "vintage": 2020,
+        },
+        "time": time.time(),
+        "household_id": 1,
+        "barcode": "_label_1",
+        "photo_data": b"jpeg",
+    }
+    handler._dispatch_callback = AsyncMock()
+    update = _text_update("remove this")
+    await handler._maybe_typed_stock(update, MagicMock(), "remove this")
+    handler._dispatch_callback.assert_not_awaited()
+    api.remove_stock.assert_called_once()
+    assert api.remove_stock.call_args.kwargs.get("reason") == "removed"
+
+
+@pytest.mark.asyncio
+async def test_typed_remove_this_after_add_uses_the_committed_wine():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = []
+    api.get_wine_detail.return_value = CHENIN
+    api.remove_stock.return_value = {
+        "wine_name": "Old Vine Chenin Blanc", "stock_count": 0, "item_id": 3,
+    }
+    handler = _handler(api)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": {
+            "name": "Old Vine Chenin Blanc", "producer": "Bosman", "vintage": 2020,
+        },
+        "time": time.time(),
+        "household_id": 1,
+        "barcode": "_label_1",
+        "photo_data": b"jpeg",
+        "wine_id": 9,
+        "committed": True,
+    }
+    handler._dispatch_callback = AsyncMock()
+    update = _text_update("remove this")
+    await handler._maybe_typed_stock(update, MagicMock(), "remove this")
+    handler._dispatch_callback.assert_not_awaited()
+    api.remove_stock.assert_called_once()
+    assert api.remove_stock.call_args.args[0] == 9
+    assert api.remove_stock.call_args.kwargs.get("reason") == "removed"
+
+
+@pytest.mark.asyncio
+async def test_typed_drank_this_after_drank_does_not_log_again():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = []
+    api.get_wine_detail.return_value = {
+        **CHENIN, "stock_count": 0, "items": [],
+    }
+    api.remove_stock.return_value = {"error": "No stock"}
+    api.add_stock.return_value = {
+        "wine_name": "Old Vine Chenin Blanc", "stock_count": 0, "item_id": 4,
+    }
+    handler = _handler(api)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": {
+            "name": "Old Vine Chenin Blanc", "producer": "Bosman", "vintage": 2020,
+        },
+        "time": time.time(),
+        "household_id": 1,
+        "barcode": "_label_1",
+        "photo_data": b"jpeg",
+        "wine_id": 9,
+        "committed": True,
+        "drunk": True,
+    }
+    handler._dispatch_callback = AsyncMock()
+    update = _text_update("Drank this")
+    await handler._maybe_typed_stock(update, MagicMock(), "Drank this")
+    handler._dispatch_callback.assert_not_awaited()
+    api.remove_stock.assert_not_called()
+    api.add_stock.assert_not_called()
+    text = update.message.reply_text.call_args.args[0]
+    assert "Nothing waiting" in text or "mark as drunk" in text.lower()

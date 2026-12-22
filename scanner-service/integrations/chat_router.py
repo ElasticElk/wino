@@ -671,15 +671,19 @@ class ChatRouter:
             await self._help(update, context, api, chat_id, text, parsed, locale)
             return True
         if intent == "drink_remove":
+            from integrations.telegram_bot import _fold_stock, _stock_reason
             wine_ref = (parsed.get("wine_ref") or parsed.get("slots", {}).get("wine") or "").strip()
             fact = parsed.get("fact") if isinstance(parsed.get("fact"), dict) else {}
             location = (fact.get("storage_text") or parsed.get("slots", {}).get("location") or "").strip()
+            reason = _stock_reason(_fold_stock(text))
             if not wine_ref or wine_ref.casefold() in {
                 "this", "it", "that", "dit", "hierdie",
             }:
-                return await self.handler._maybe_typed_stock(update, context, "Drank this")
+                phrase = "remove this" if reason == "removed" else "Drank this"
+                return await self.handler._maybe_typed_stock(update, context, phrase)
             return await self.handler._typed_drink_named(
                 update, context, api, None, wine_ref, location, locale=locale,
+                reason=reason,
             )
         if intent == "wine_knowledge":
             await self._wine_chat(update, context, api, chat_id, text, locale)

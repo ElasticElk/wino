@@ -510,6 +510,36 @@ def test_stock_remove_creates_event_move_does_not(
     assert ClubEvent.objects.filter(kind="opened", item_id=item.id).count() == 1
 
 
+def test_stock_remove_reason_removed_skips_opened(
+    client, db, django_user_model, django_capture_on_commit_callbacks,
+):
+    hillside, _riverside, riley, _sam, _lee = _people(django_user_model)
+    _enable_clubs()
+    wine = Wine.objects.create(
+        name="Merlot", household=hillside, user=riley, wine_type="RE",
+        country="ZA", vintage=2019,
+    )
+    item = StorageItem.objects.create(storage=_fridge(hillside), wine=wine, user=riley)
+    club = Club.objects.create(name="Thursday reds", created_by=riley)
+    ClubMembership.objects.create(
+        club=club, user=riley, role="owner", household=hillside,
+    )
+    with django_capture_on_commit_callbacks(execute=True):
+        removed = _auth(client, riley).post(
+            reverse("api-stock-remove"),
+            data={"item_id": item.id, "reason": "removed"},
+            content_type="application/json",
+        )
+    assert removed.status_code == 200, removed.content
+    assert ClubEvent.objects.count() == 0
+    with django_capture_on_commit_callbacks(execute=True):
+        restored = _auth(client, riley).post(
+            reverse("api-stock-restore", args=[item.id]),
+        )
+    assert restored.status_code == 200, restored.content
+    assert ClubEvent.objects.count() == 0
+
+
 def test_unique_opened_per_club_item(db, django_user_model):
     hillside, _riverside, riley, _sam, _lee = _people(django_user_model)
     _enable_clubs()

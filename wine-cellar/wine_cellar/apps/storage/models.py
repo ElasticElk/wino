@@ -49,6 +49,12 @@ class StorageItem(UserContentModel):
         (VOTE_MEH, "Indifferent"),
         (VOTE_UP, "Thumbs up"),
     ]
+    REASON_DRANK = "drank"
+    REASON_REMOVED = "removed"
+    REASON_CHOICES = [
+        (REASON_DRANK, "Drank"),
+        (REASON_REMOVED, "Removed"),
+    ]
 
     storage = models.ForeignKey(Storage, on_delete=models.CASCADE, related_name="items")
     wine = models.ForeignKey(Wine, on_delete=models.CASCADE)
@@ -59,6 +65,11 @@ class StorageItem(UserContentModel):
     price = models.DecimalField(max_digits=6, decimal_places=2, null=True)
     vote = models.CharField(
         max_length=8, choices=VOTE_CHOICES, null=True, blank=True,
+    )
+    # Null on older rows and on bottles still in stock. A stock correction
+    # stores "removed" so club feed skips the false "opened" event.
+    removal_reason = models.CharField(
+        max_length=16, choices=REASON_CHOICES, null=True, blank=True,
     )
 
     class Meta:
