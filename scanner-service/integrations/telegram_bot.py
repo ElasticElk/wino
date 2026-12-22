@@ -583,6 +583,17 @@ def _committed_scan_markup(
     return InlineKeyboardMarkup(rows)
 
 
+def _scan_undone_extra(locale: str, stock, card: dict | None = None) -> str:
+    """Add-undo takes a bottle out; Drank/Remove-undo puts one back."""
+    from integrations.copy import t as copy_t
+    key = (
+        "chat.scan.undone"
+        if (card or {}).get("undone") == "add"
+        else "chat.scan.put_back"
+    )
+    return copy_t(locale, key, stock=stock)
+
+
 def _stock_leave_markup(wine_id: int, *, page: int = 0, original: str = "") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(
@@ -4998,9 +5009,12 @@ class TelegramBotHandler:
         with self._lock:
             self.pending_store.pop(self._pkey(api, barcode), None)
 
-    def _commit_pending(self, api, barcode: str, wine_id: int) -> None:
+    def _commit_pending(self, api, barcode: str, wine_id: int, *, drunk: bool = False) -> None:
         """Keep the card after Add/Drank so a back-label photo can still attach."""
-        self._update_pending(api, barcode, wine_id=wine_id, committed=True)
+        fields = {"wine_id": wine_id, "committed": True}
+        if drunk:
+            fields["drunk"] = True
+        self._update_pending(api, barcode, **fields)
 
     def _next_label_key(self) -> str:
         """Unique key for a label analysed without a barcode.
@@ -6115,7 +6129,7 @@ class TelegramBotHandler:
                             wine_id, merged, query.message, api,
                             update.effective_chat.id, created_name,
                         )
-                        self._commit_pending(api, barcode, wine_id)
+                        self._commit_pending(api, barcode, wine_id, drunk=True)
                         grok = dict(merged)
                         if grok:
                             self._touch_label_card(
@@ -6200,6 +6214,10 @@ class TelegramBotHandler:
                     drunk=True, in_progress=False, guard=False,
                     wine_id=wine_id,
                 )
+                if barcode:
+                    self._update_pending(
+                        api, barcode, drunk=True, committed=True, wine_id=wine_id,
+                    )
                 await self._show_drank_card(
                     query, api, name=name, stock=result.get("stock_count", 0),
                     item_id=item_id, wine_id=wine_id,
@@ -6853,16 +6871,14 @@ class TelegramBotHandler:
                 if "error" in result:
                     await _safe_edit(query,f"⚠️ Could not undo: {result['error']}")
                 else:
-                    from integrations.copy import t as copy_t
                     locale = self._empty_locale(query)
                     card = self._touch_label_card(
                         query.message, item_id=None, drunk=False,
-                        committed=True, undone=True,
+                        committed=True, undone="add",
                         stock_count=result.get("stock_count", 0),
                     ) or {}
-                    extra = copy_t(
-                        locale, "chat.scan.put_back",
-                        stock=result.get("stock_count", 0),
+                    extra = _scan_undone_extra(
+                        locale, result.get("stock_count", 0), card,
                     ) if card.get("grok_data") else (
                         f"↩️ <b>Undone.</b> {result['wine_name']}\n"
                         f"📊 In stock: {result['stock_count']}"
@@ -7312,17 +7328,18 @@ class TelegramBotHandler:
                     if card.get("grok_data"):
                         card = self._touch_label_card(
                             query.message, item_id=None, drunk=False,
-                            committed=True, undone=True, stock_count=stock,
+                            committed=True, undone="drank", stock_count=stock,
                         ) or {**card, "item_id": None, "drunk": False,
-                              "committed": True, "undone": True,
+                              "committed": True, "undone": "drank",
                               "stock_count": stock}
+                        extra = _scan_undone_extra(locale, stock, card)
                         markup = self._committed_card_markup(
                             api, card, drank=False,
                         )
                     else:
                         self._touch_label_card(
                             query.message, item_id=None, drunk=False,
-                            committed=True, undone=True, stock_count=stock,
+                            committed=True, undone="drank", stock_count=stock,
                         )
                     await self._edit_with_scan_notes(
                         query, extra, markup, card=card,
@@ -8387,9 +8404,12 @@ class TelegramBotHandler:
             return False
         query = _as_edit_query(update)
         if parsed.kind == "this":
+            # After Add/Drank the pending stays committed so a back-photo
+            # still attaches. "remove this" needs that wine; "drank this"
+            # must not, or a second tap/type logs another drunk bottle.
             cards = self._open_label_cards(
                 api, max_age=TYPED_ADD_TTL, include_complete=True,
-                include_committed=True,
+                include_committed=parsed.reason == "removed",
             )
             locale = self.reply_locale(update)
             if not cards:
@@ -8412,6 +8432,7 @@ class TelegramBotHandler:
                 if wine_id:
                     await self._drink_existing(
                         query, api, context, wine_id, reason="removed",
+                        log_if_empty=False,
                     )
                     return True
                 if hits:
@@ -8432,6 +8453,7 @@ class TelegramBotHandler:
             if wine_id:
                 await self._drink_existing(
                     query, api, context, wine_id, reason=parsed.reason,
+                    log_if_empty=not data.get("committed") and not data.get("drunk"),
                 )
                 return True
             # Real telegram.Update is frozen — never assign callback_query on it.
@@ -8626,7 +8648,7 @@ class TelegramBotHandler:
 
     async def _drink_existing(
         self, query, api, context, wine_id: int, *, storage_name: str | None = None,
-        reason: str = "drank",
+        reason: str = "drank", log_if_empty: bool = True,
     ):
         """Remove one in-stock bottle and show the drank or just-removed card."""
         if storage_name is None:
@@ -8684,7 +8706,11 @@ class TelegramBotHandler:
             return
         if not isinstance(result, dict) or result.get("error"):
             err = (result or {}).get("error") if isinstance(result, dict) else None
-            if reason != "removed" and err and "no stock" in str(err).lower():
+            if (
+                log_if_empty
+                and reason != "removed"
+                and err and "no stock" in str(err).lower()
+            ):
                 try:
                     result = api.add_stock(wine_id, drank=True)
                 except Exception:
@@ -8978,7 +9004,7 @@ class TelegramBotHandler:
         locale = self.reply_locale(chat_id=chat_id) if chat_id else "en"
         if card.get("undone"):
             extra = (
-                copy_t(locale, "chat.scan.put_back", stock=card.get("stock_count") or 0)
+                _scan_undone_extra(locale, card.get("stock_count") or 0, card)
                 + "\n📸 Attached the other side."
             )
             markup = self._committed_card_markup(api, card, drank=False)
@@ -10112,7 +10138,7 @@ class TelegramBotHandler:
         stock = entry.get("stock_count") or 0
         name = entry.get("wine_name") or grok_data.get("name") or "that wine"
         if entry.get("undone"):
-            extra = copy_t(locale, "chat.scan.put_back", stock=stock)
+            extra = _scan_undone_extra(locale, stock, entry)
             markup = self._committed_card_markup(api, entry, drank=False)
         elif entry.get("drunk"):
             extra = copy_t(locale, "chat.scan.drank", stock=stock)

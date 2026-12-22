@@ -40,6 +40,7 @@ from integrations.telegram_bot import (
     _merge_stored_references,
     _needs_references,
     _safe_edit,
+    _scan_undone_extra,
     apply_vote_choice,
     apply_vote_thanks,
     build_drank_view,
@@ -2999,12 +3000,32 @@ async def test_add_undo_keeps_notes_and_does_not_restore():
     assert api.remove_stock.call_args.kwargs.get("item_id") == 3
     text = query.edit_message_text.call_args.args[0]
     assert "Ripe quince" in text
+    assert "Undone" in text
+    assert "Put back" not in text
     labels = _labels_from(query.edit_message_text.call_args.kwargs.get("reply_markup"))
     assert not any("Add to cellar" in t for t in labels)
     assert not any(t == DRANK_THIS_LABEL for t in labels)
     card = handler._label_cards["4242:7"]
-    assert card.get("undone") is True
+    assert card.get("undone") == "add"
     assert card.get("committed") is True
+    status = _status_msg()
+    await handler._paint_enriched_committed_card(
+        status, api, dict(NOTES), dict(card),
+    )
+    painted = status.edit_text.call_args.args[0]
+    assert "Undone" in painted
+    assert "Put back" not in painted
+
+
+def test_undone_add_copy_is_not_put_back():
+    add_card = {"undone": "add"}
+    assert "Undone" in _scan_undone_extra("en", 1, add_card)
+    assert "Put back" not in _scan_undone_extra("en", 1, add_card)
+    assert "Ontdoen" in _scan_undone_extra("af", 1, add_card)
+    drank_card = {"undone": "drank"}
+    assert "Put back" in _scan_undone_extra("en", 2, drank_card)
+    assert "Undone" not in _scan_undone_extra("en", 2, drank_card)
+    assert "Teruggesit" in _scan_undone_extra("af", 2, drank_card)
 
 
 @pytest.mark.asyncio

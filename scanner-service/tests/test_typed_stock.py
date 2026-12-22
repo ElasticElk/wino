@@ -649,3 +649,38 @@ async def test_typed_remove_this_after_add_uses_the_committed_wine():
     api.remove_stock.assert_called_once()
     assert api.remove_stock.call_args.args[0] == 9
     assert api.remove_stock.call_args.kwargs.get("reason") == "removed"
+
+
+@pytest.mark.asyncio
+async def test_typed_drank_this_after_drank_does_not_log_again():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = []
+    api.get_wine_detail.return_value = {
+        **CHENIN, "stock_count": 0, "items": [],
+    }
+    api.remove_stock.return_value = {"error": "No stock"}
+    api.add_stock.return_value = {
+        "wine_name": "Old Vine Chenin Blanc", "stock_count": 0, "item_id": 4,
+    }
+    handler = _handler(api)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": {
+            "name": "Old Vine Chenin Blanc", "producer": "Bosman", "vintage": 2020,
+        },
+        "time": time.time(),
+        "household_id": 1,
+        "barcode": "_label_1",
+        "photo_data": b"jpeg",
+        "wine_id": 9,
+        "committed": True,
+        "drunk": True,
+    }
+    handler._dispatch_callback = AsyncMock()
+    update = _text_update("Drank this")
+    await handler._maybe_typed_stock(update, MagicMock(), "Drank this")
+    handler._dispatch_callback.assert_not_awaited()
+    api.remove_stock.assert_not_called()
+    api.add_stock.assert_not_called()
+    text = update.message.reply_text.call_args.args[0]
+    assert "Nothing waiting" in text or "mark as drunk" in text.lower()
