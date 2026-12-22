@@ -403,3 +403,41 @@ def test_restore_cannot_touch_another_household(client, cellar):
     assert response.status_code == 404
     item.refresh_from_db()
     assert item.deleted is True
+
+
+def test_remove_stores_reason_and_default_is_drank(client, cellar):
+    user, household, wine, big, kitchen, token = cellar
+    first = StorageItem.objects.create(storage=kitchen, wine=wine, user=user)
+    second = StorageItem.objects.create(storage=kitchen, wine=wine, user=user)
+    _auth(client, token, household)
+
+    drank = client.post(
+        reverse("api-stock-remove"),
+        data={"wine_id": wine.id, "storage_name": "Kitchen"},
+        content_type="application/json",
+    )
+    assert drank.status_code == 200, drank.content
+    assert drank.json()["reason"] == "drank"
+    first.refresh_from_db()
+    second.refresh_from_db()
+    gone = first if first.deleted else second
+    kept = second if first.deleted else first
+    assert gone.removal_reason == StorageItem.REASON_DRANK
+    assert kept.deleted is False
+
+    correction = client.post(
+        reverse("api-stock-remove"),
+        data={"item_id": kept.id, "reason": "removed"},
+        content_type="application/json",
+    )
+    assert correction.status_code == 200, correction.content
+    assert correction.json()["reason"] == "removed"
+    kept.refresh_from_db()
+    assert kept.deleted is True
+    assert kept.removal_reason == StorageItem.REASON_REMOVED
+
+    restored = client.post(reverse("api-stock-restore", args=[kept.id]))
+    assert restored.status_code == 200, restored.content
+    kept.refresh_from_db()
+    assert kept.deleted is False
+    assert kept.removal_reason is None

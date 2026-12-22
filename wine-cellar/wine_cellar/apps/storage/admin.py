@@ -19,8 +19,9 @@ class StorageItemAdmin(admin.ModelAdmin):
         "row",
         "column",
         "deleted",
+        "removal_reason",
         "vote",
         "created",
     )
     search_fields = ("wine__name", "storage__name")
-    list_filter = ("storage", "deleted", "vote")
+    list_filter = ("storage", "deleted", "removal_reason", "vote")

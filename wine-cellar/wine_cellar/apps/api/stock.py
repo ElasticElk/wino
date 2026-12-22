@@ -84,6 +84,7 @@ def add_stock_item(
         price=price,
         row=row,
         deleted=drank,
+        removal_reason=StorageItem.REASON_DRANK if drank else None,
     )
     refresh_taste(household)
     payload = {

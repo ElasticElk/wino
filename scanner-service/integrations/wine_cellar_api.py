@@ -78,7 +78,7 @@ class WineCellarAPI:
         return resp.json()
 
     def remove_stock(self, wine_id: int | None = None, storage_name: str | None = None,
-                     item_id: int | None = None) -> dict:
+                     item_id: int | None = None, reason: str | None = None) -> dict:
         data = {}
         if wine_id is not None:
             data["wine_id"] = wine_id
@@ -86,6 +86,8 @@ class WineCellarAPI:
             data["item_id"] = item_id
         if storage_name:
             data["storage_name"] = storage_name
+        if reason:
+            data["reason"] = reason
         resp = self.session.post(
             f"{self.base_url}/api/stock/remove/", json=data, timeout=10,
         )

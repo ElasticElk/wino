@@ -89,6 +89,8 @@ PHOTO_TRIAGE_FAILED = (
     "a closer, brighter shot of the label usually works."
 )
 DRANK_THIS_LABEL = "\U0001F377 Drank this"
+DRANK_ONE_LABEL = "\U0001F377 Drank one"
+JUST_REMOVE_LABEL = "\u2796 Just remove"
 WINE_SITE_LINK = "Open in Whiney Wino"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
@@ -99,6 +101,7 @@ class TypedStock(NamedTuple):
     kind: str
     query: str = ""
     location: str = ""
+    reason: str = "drank"
 
 
 def _stock_phrases(key: str) -> tuple[str, ...]:
@@ -151,6 +154,20 @@ def _has_stock_verb(folded: str) -> bool:
     return False
 
 
+def _stock_reason(folded: str) -> str:
+    """Split typed 'I drank' from a plain stock correction."""
+    drink_needles = ("drank", "finished", "gedrink")
+    remove_needles = (
+        "remove", "removed", "took out", "take one out", "took it out",
+        "verwyder", "uitgehaal",
+    )
+    if any(needle in folded for needle in drink_needles):
+        return "drank"
+    if any(needle in folded for needle in remove_needles):
+        return "removed"
+    return "drank"
+
+
 def _split_location(text: str) -> tuple[str, str]:
     for prep in _stock_phrases("loc_prep"):
         needle = f" {prep} "
@@ -172,8 +189,9 @@ def parse_typed_stock(text: str) -> TypedStock | None:
     folded = _fold_stock(raw)
     if _TYPED_STOCK_SKIP.match(folded):
         return None
+    reason = _stock_reason(folded)
     if _is_typed_this(folded):
-        return TypedStock("this")
+        return TypedStock("this", reason=reason)
     if not _has_stock_verb(folded):
         return None
     body = _strip_prefix_phrase(folded, _stock_phrases("subjects"))
@@ -184,9 +202,9 @@ def parse_typed_stock(text: str) -> TypedStock | None:
     query = body.strip(" .,!")
     if not query:
         if location:
-            return TypedStock("of", "", location)
-        return TypedStock("this")
-    return TypedStock("of", query, location)
+            return TypedStock("of", "", location, reason)
+        return TypedStock("this", reason=reason)
+    return TypedStock("of", query, location, reason)
 
 
 def _stock_needles(query: str) -> list[str]:
@@ -257,22 +275,29 @@ def match_storage_name(location: str, storages) -> str:
     return hits[0] if len(hits) == 1 else ""
 
 
-def _confirm_drink_markup(wine_id: int) -> InlineKeyboardMarkup:
+def _confirm_drink_markup(wine_id: int, *, reason: str = "drank") -> InlineKeyboardMarkup:
+    if reason == "removed":
+        yes = "➖ Yes, just remove"
+        original = "rm"
+    else:
+        yes = "\U0001F377 Yes, drank it"
+        original = ""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(
-            "\U0001F377 Yes, drank it",
-            callback_data=_cb("dy", wine_id=wine_id),
+            yes,
+            callback_data=_cb("dy", wine_id=wine_id, original=original),
         )],
         [InlineKeyboardButton("❌ Cancel", callback_data=_cb("x"))],
     ])
 
 
-def _confirm_drink_text(wine: dict, locale: str = "en") -> str:
+def _confirm_drink_text(wine: dict, locale: str = "en", *, reason: str = "drank") -> str:
     from integrations.copy import t as copy_t
     name = html.escape(str(wine.get("name") or "that wine"), quote=False)
     stock = wine.get("stock_count")
     extra = copy_t(locale, "chat.drink.stock_bit", stock=stock) if stock is not None else ""
-    return copy_t(locale, "chat.drink.confirm", name=name, extra=extra)
+    key = "chat.remove.confirm" if reason == "removed" else "chat.drink.confirm"
+    return copy_t(locale, key, name=name, extra=extra)
 
 WINE_TYPES = {
     "RE": "Red", "WH": "White", "RO": "Rose", "SP": "Sparkling",
@@ -496,6 +521,77 @@ def build_drank_view(
         )])
     rows.append(vote_keyboard_row(item_id, chosen))
     return text, InlineKeyboardMarkup(rows)
+
+
+def build_removed_view(
+    wine_name: str, stock_count: int, item_id: int | None = None,
+    wine_id: int | None = None, locale: str = "en",
+) -> tuple[str, InlineKeyboardMarkup]:
+    from integrations.copy import t as copy_t
+    safe = html.escape(str(wine_name or "that wine"), quote=False)
+    text = copy_t(locale, "chat.removed", name=safe, stock=stock_count)
+    rows = []
+    if item_id and wine_id:
+        rows.append([InlineKeyboardButton(
+            "\u21a9\ufe0f Undo",
+            callback_data=_cb("ul", wine_id=wine_id, item_id=item_id),
+        )])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _with_scan_notes(
+    card: dict | None, extra: str, *, pending_refs: bool = False,
+) -> str:
+    """Keep tasting notes on the scan card; append a short status line."""
+    grok = (card or {}).get("grok_data")
+    if not grok:
+        return extra
+    text = LABEL_HEADER + _grok_summary(grok) + ((card or {}).get("suffix") or "")
+    if pending_refs:
+        text += REFS_PENDING_NOTE
+    extra = (extra or "").strip()
+    if not extra:
+        return text.rstrip()
+    return text.rstrip() + "\n\n" + extra
+
+
+def _committed_scan_markup(
+    *, wine_id, item_id=None, barcode="", pending=None, drank=False,
+    chosen: str | None = None,
+) -> InlineKeyboardMarkup:
+    """Undo / votes / back-photo / Add photo-info after Add or Drank."""
+    rows = []
+    if item_id and wine_id:
+        rows.append([InlineKeyboardButton(
+            "\u21a9\ufe0f Undo",
+            callback_data=_cb("ul", wine_id=wine_id, item_id=item_id),
+        )])
+    if drank and item_id:
+        rows.append(vote_keyboard_row(item_id, chosen))
+    rows.extend(_another_photo_row(barcode, pending))
+    if wine_id:
+        rows.append([
+            InlineKeyboardButton(ADD_PHOTO_INFO, callback_data=_cb("ai", wine_id=wine_id)),
+            InlineKeyboardButton(VIEW_WINE, callback_data=_cb("det", wine_id=wine_id)),
+        ])
+    return InlineKeyboardMarkup(rows)
+
+
+def _stock_leave_markup(wine_id: int, *, page: int = 0, original: str = "") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            DRANK_ONE_LABEL,
+            callback_data=_cb("rd", wine_id=wine_id, page=page, original=original),
+        )],
+        [InlineKeyboardButton(
+            JUST_REMOVE_LABEL,
+            callback_data=_cb("rj", wine_id=wine_id, page=page, original=original),
+        )],
+        [InlineKeyboardButton(
+            "❌ Cancel",
+            callback_data=_cb("rc", wine_id=wine_id, page=page, original=original),
+        )],
+    ])
 
 
 def format_drank_at(value) -> str:
@@ -753,7 +849,7 @@ def _active_pendings(pending_store: dict, household_id=None) -> dict:
     now = time.time()
     active = {}
     for key, data in pending_store.items():
-        if key.startswith("_") or data.get("resolved"):
+        if key.startswith("_") or data.get("resolved") or data.get("committed"):
             continue
         if (now - data.get("time", 0)) >= PENDING_TIMEOUT_SECONDS:
             continue
@@ -4722,7 +4818,14 @@ class TelegramBotHandler:
         keyboard = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("\U0001F4E5 +1", callback_data=_cb("in", wine_id=wine_id)),
-                InlineKeyboardButton("\U0001F4E4 -1", callback_data=_cb("out", wine_id=wine_id)),
+            ],
+            [
+                InlineKeyboardButton(
+                    DRANK_ONE_LABEL, callback_data=_cb("rd", wine_id=wine_id),
+                ),
+                InlineKeyboardButton(
+                    JUST_REMOVE_LABEL, callback_data=_cb("rj", wine_id=wine_id),
+                ),
             ],
             [
                 InlineKeyboardButton("\U0001F4DD Notes", callback_data=_cb("nt", wine_id=wine_id)),
@@ -4823,7 +4926,8 @@ class TelegramBotHandler:
                 logger.warning(f"[PHOTO] Failed to upload back image: {e}")
 
     def _open_label_cards(self, api, *, max_age: float | None = None,
-                          include_complete: bool = False) -> list[tuple[str, dict]]:
+                          include_complete: bool = False,
+                          include_committed: bool = False) -> list[tuple[str, dict]]:
         """Uncommitted label cards, newest first, including `_label_` keys."""
         now = time.time()
         hid = self._hid(api)
@@ -4831,9 +4935,11 @@ class TelegramBotHandler:
         found = []
         with self._lock:
             for key, data in self.pending_store.items():
-                if not isinstance(data, dict) or data.get("resolved") or data.get("wine_id"):
+                if not isinstance(data, dict) or data.get("resolved"):
                     continue
                 if key.startswith("_edit_"):
+                    continue
+                if (data.get("committed") or data.get("wine_id")) and not include_committed:
                     continue
                 if (now - data.get("time", 0)) >= timeout:
                     continue
@@ -4851,7 +4957,7 @@ class TelegramBotHandler:
     def _is_pending(self, api, barcode: str) -> bool:
         with self._lock:
             data = self.pending_store.get(self._pkey(api, barcode))
-            if not data or data.get("resolved"):
+            if not data or data.get("resolved") or data.get("committed"):
                 return False
             return (time.time() - data.get("time", 0)) < PENDING_TIMEOUT_SECONDS
 
@@ -4866,6 +4972,10 @@ class TelegramBotHandler:
         """
         with self._lock:
             self.pending_store.pop(self._pkey(api, barcode), None)
+
+    def _commit_pending(self, api, barcode: str, wine_id: int) -> None:
+        """Keep the card after Add/Drank so a back-label photo can still attach."""
+        self._update_pending(api, barcode, wine_id=wine_id, committed=True)
 
     def _next_label_key(self) -> str:
         """Unique key for a label analysed without a barcode.
@@ -4989,11 +5099,49 @@ class TelegramBotHandler:
             return card.get("paid")
         return self._pending_paid.get(wine_id)
 
-    def _added_markup(self, wine_id, *, drank: bool = False) -> InlineKeyboardMarkup:
+    def _added_markup(self, wine_id, *, drank: bool = False,
+                      item_id=None, barcode="", pending=None,
+                      chosen: str | None = None) -> InlineKeyboardMarkup:
         """Follow-ups under a plain "Added" / "Drank" line: never a dead end."""
         from integrations.telegram_nav import follow_up_rows
+        if barcode or pending or item_id:
+            return _committed_scan_markup(
+                wine_id=wine_id, item_id=item_id, barcode=barcode,
+                pending=pending, drank=drank, chosen=chosen,
+            )
         kind = "removed" if drank else "added"
-        return InlineKeyboardMarkup(follow_up_rows(kind, {"wine_id": wine_id}))
+        rows = follow_up_rows(kind, {"wine_id": wine_id})
+        if wine_id and not drank:
+            rows = [[
+                InlineKeyboardButton(ADD_PHOTO_INFO, callback_data=_cb("ai", wine_id=wine_id)),
+                InlineKeyboardButton(VIEW_WINE, callback_data=_cb("det", wine_id=wine_id)),
+            ]] + rows
+        return InlineKeyboardMarkup(rows)
+
+    def _scan_pending_for(self, api, card: dict | None) -> tuple[str, dict]:
+        barcode = (card or {}).get("pending_key") or ""
+        pending = self._get_pending(api, barcode) if barcode else {}
+        return barcode, pending
+
+    def _committed_card_markup(self, api, card: dict | None, *, drank: bool = False,
+                               chosen: str | None = None) -> InlineKeyboardMarkup:
+        card = card or {}
+        barcode, pending = self._scan_pending_for(api, card)
+        return _committed_scan_markup(
+            wine_id=card.get("wine_id"), item_id=card.get("item_id"),
+            barcode=barcode, pending=pending, drank=drank,
+            chosen=chosen or card.get("vote"),
+        )
+
+    async def _edit_with_scan_notes(self, query, extra: str, markup, *,
+                                    pending_refs: bool = False, card: dict | None = None):
+        card = card if card is not None else self._card_logged_item(query.message)
+        await _safe_edit(
+            query,
+            _with_scan_notes(card, extra, pending_refs=pending_refs),
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
 
     async def _tap_busy(self, query) -> None:
         try:
@@ -5020,18 +5168,62 @@ class TelegramBotHandler:
             return {}
         return dict(self._label_cards.get(self._card_key(message)) or {})
 
+    async def _show_drank_card(
+        self, query, api, *, name, stock, item_id, wine_id, locale: str | None = None,
+    ):
+        locale = locale or self._empty_locale(query)
+        from integrations.copy import t as copy_t
+        card = self._card_logged_item(query.message)
+        if card.get("grok_data"):
+            extra = copy_t(locale, "chat.scan.drank", stock=stock)
+            if item_id:
+                extra += "\n\n" + _vote_prompt(locale)
+            markup = self._committed_card_markup(
+                api, {**card, "item_id": item_id, "wine_id": wine_id}, drank=True,
+            )
+            await self._edit_with_scan_notes(
+                query, extra, markup, card=card,
+                pending_refs=bool(card.get("pending_lookup")),
+            )
+            return
+        if item_id:
+            text, markup = build_drank_view(
+                name, stock, item_id, wine_id=wine_id, locale=locale,
+            )
+            await _safe_edit(query, text, parse_mode="HTML", reply_markup=markup)
+            return
+        await _safe_edit(
+            query,
+            copy_t(
+                locale, "chat.drank",
+                name=html.escape(str(name), quote=False), stock=stock,
+            ),
+            parse_mode="HTML",
+        )
+
     async def _reshow_drank(self, query, card: dict):
         name = card.get("wine_name") or "that wine"
         item_id = card.get("item_id")
         stock = card.get("stock_count") or 0
         locale = self._empty_locale(query)
+        from integrations.copy import t as copy_t
+        if card.get("grok_data") and item_id:
+            extra = (
+                copy_t(locale, "chat.scan.drank", stock=stock)
+                + "\n\n" + _vote_prompt(locale)
+            )
+            api = self._get_api(query)
+            await self._edit_with_scan_notes(
+                query, extra, self._committed_card_markup(api, card, drank=True),
+                card=card,
+            )
+            return
         if item_id:
             text, markup = build_drank_view(
                 name, stock, item_id, wine_id=card.get("wine_id"), locale=locale,
             )
             await _safe_edit(query, text, parse_mode="HTML", reply_markup=markup)
             return
-        from integrations.copy import t as copy_t
         await _safe_edit(
             query,
             copy_t(
@@ -5048,12 +5240,15 @@ class TelegramBotHandler:
         """Fridge picker after creating a wine, when the household has several storages."""
         card = self._card_logged_item(query.message)
         if card.get("item_id") and not card.get("drunk") and not card.get("guard"):
-            await _safe_edit(
-                query,
+            extra = (
                 f"📥 <b>Added:</b> {card.get('wine_name') or name}\n"
-                f"📊 In stock: {card.get('stock_count') or 0}",
-                parse_mode="HTML",
-                reply_markup=self._added_markup(wine_id),
+                f"📊 In stock: {card.get('stock_count') or 0}"
+            )
+            await self._edit_with_scan_notes(
+                query, extra,
+                self._committed_card_markup(api, card, drank=False)
+                if card.get("grok_data") else self._added_markup(wine_id),
+                card=card,
             )
             return
         if paid is not None:
@@ -5118,39 +5313,41 @@ class TelegramBotHandler:
                     "Skip", callback_data=_cb("sd", item_id=item_id, row=-1, wine_id=wine_id),
                 )])
                 tip = BARCODE_TIP if ask_barcode else ""
-                await _safe_edit(
-                    query,
+                extra = (
                     f"🍷 <b>Wine created:</b> {name}\n"
                     f"📍 {storage_name}{tip}\n\n"
-                    f"🗄 <b>Which drawer?</b>",
-                    parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup(keyboard),
+                    f"🗄 <b>Which drawer?</b>"
+                )
+                await self._edit_with_scan_notes(
+                    query, extra, InlineKeyboardMarkup(keyboard),
                 )
             else:
                 first = self._first_bottle_line(
                     query.message.chat_id, name, stock.get("stock_count"),
                 )
+                card = self._card_logged_item(query.message)
+                from integrations.copy import t as copy_t
+                locale = self._empty_locale(query)
                 if first:
-                    await _safe_edit(
-                        query,
-                        _append_wine_url(first, api, wine_id),
-                        parse_mode="HTML",
-                        reply_markup=InlineKeyboardMarkup(_wine_followup_rows(wine_id)),
-                    )
+                    extra = _append_wine_url(first, api, wine_id)
+                elif card.get("grok_data"):
+                    extra = copy_t(locale, "chat.scan.added", stock=stock.get("stock_count", 0))
+                    extra += f"\n📍 {storage_name}"
                 else:
                     tip = BARCODE_TIP if ask_barcode else ""
-                    text = (
+                    extra = (
                         f"🍷 <b>Wine added:</b> {name}\n"
                         f"📍 {storage_name}{tip}\n"
                         f"📊 In stock: {stock['stock_count']}\n\n"
                         f"⏳ <i>Looking up ratings and price — these will arrive in a follow-up message in a few seconds.</i>"
                     )
-                    await _safe_edit(
-                        query,
-                        _append_wine_url(text, api, wine_id),
-                        parse_mode="HTML",
-                        reply_markup=InlineKeyboardMarkup(_wine_followup_rows(wine_id)),
-                    )
+                    extra = _append_wine_url(extra, api, wine_id)
+                markup = (
+                    self._committed_card_markup(api, card, drank=False)
+                    if card.get("grok_data")
+                    else InlineKeyboardMarkup(_wine_followup_rows(wine_id))
+                )
+                await self._edit_with_scan_notes(query, extra, markup, card=card)
             return
         keyboard = []
         for s in storages:
@@ -5161,14 +5358,17 @@ class TelegramBotHandler:
                 label,
                 callback_data=_cb("si", wine_id=wine_id, page=s["id"]),
             )])
+        card = self._card_logged_item(query.message)
+        barcode, pending = self._scan_pending_for(api, card)
+        keyboard.extend(_another_photo_row(barcode, pending))
         heading = "Wine created" if created else "Wine added"
         tip = BARCODE_TIP if ask_barcode else ""
-        await _safe_edit(
-            query,
+        extra = (
             f"🍷 <b>{heading}:</b> {name}{tip}\n\n"
-            f"📍 <b>Where are you storing this?</b>",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(keyboard),
+            f"📍 <b>Where are you storing this?</b>"
+        )
+        await self._edit_with_scan_notes(
+            query, extra, InlineKeyboardMarkup(keyboard), card=card,
         )
 
     async def _add_pending_wine(
@@ -5345,7 +5545,7 @@ class TelegramBotHandler:
                 chat_id, result.get("name", ""),
             )
 
-            self._resolve_pending(api, barcode)
+            self._commit_pending(api, barcode, wine_id)
             await self._prompt_where_to_store(
                 query, api, context,
                 wine_id=wine_id, name=result.get("name") or "",
@@ -5506,7 +5706,7 @@ class TelegramBotHandler:
         # Fridge +/- use custom answer toasts; all others answer immediately.
         # answer() fails on callbacks older than ~48h; that must not abort the
         # handler, or every button in the user's scrollback becomes a no-op.
-        if action not in ("+", "-", "mv", "ss", "vt", "ul", "ap"):
+        if action not in ("+", "mv", "ss", "vt", "ul", "ap"):
             try:
                 await query.answer()
             except Exception as e:
@@ -5755,10 +5955,25 @@ class TelegramBotHandler:
                 else:
                     wine_id = hits[0]["id"]
             if action != "dk" and wine_id:
+                reason = "removed" if data.get("original") == "rm" else "drank"
                 await self._drink_existing(
                     query, api, context, wine_id, storage_name=storage_name,
+                    reason=reason,
                 )
                 return
+
+        if action in ("rd", "rj"):
+            wine_id = data.get("wine_id")
+            if not wine_id:
+                await _safe_edit(query, "Couldn't find that wine.")
+                return
+            reason = "removed" if action == "rj" else "drank"
+            await self._drink_existing(query, api, context, wine_id, reason=reason)
+            return
+
+        if action == "rc":
+            await self._cancel_leave_choice(query, api, data)
+            return
 
         if action == "dc":
             wine_id = data.get("wine_id")
@@ -5773,11 +5988,14 @@ class TelegramBotHandler:
             if detail:
                 wine = detail
             chat_id = str(getattr(query.message, "chat_id", "") or "")
+            reason = "removed" if data.get("original") == "rm" else "drank"
             await _safe_edit(
                 query,
-                _confirm_drink_text(wine, self.reply_locale(chat_id=chat_id)),
+                _confirm_drink_text(
+                    wine, self.reply_locale(chat_id=chat_id), reason=reason,
+                ),
                 parse_mode="HTML",
-                reply_markup=_confirm_drink_markup(wine_id),
+                reply_markup=_confirm_drink_markup(wine_id, reason=reason),
             )
             return
 
@@ -5842,9 +6060,24 @@ class TelegramBotHandler:
                             wine_id, merged, query.message, api,
                             update.effective_chat.id, created_name,
                         )
-                        self._resolve_pending(api, barcode)
+                        self._commit_pending(api, barcode, wine_id)
+                        grok = dict(merged)
+                        if grok:
+                            self._touch_label_card(
+                                query.message, grok_data=grok, pending_key=barcode,
+                            )
                     elif status == "created":
                         wine_id = existing_id
+                        if (card or {}).get("item_id"):
+                            if (card or {}).get("drunk"):
+                                await self._reshow_drank(query, card)
+                            else:
+                                await self._prompt_where_to_store(
+                                    query, api, context,
+                                    wine_id=wine_id,
+                                    name=(card or {}).get("wine_name") or "",
+                                )
+                            return
                     else:
                         wine_id = (card or {}).get("wine_id")
                         if not wine_id:
@@ -5868,10 +6101,10 @@ class TelegramBotHandler:
                         stock = detail.get("stock_count")
                         if stock is None:
                             stock = 0
-                        await _safe_edit(query,
-                            f"\U0001F377 <b>Drank:</b> {name}\n"
-                            f"\U0001F4CA In stock: {stock}",
-                            parse_mode="HTML",
+                        await self._show_drank_card(
+                            query, api, name=name, stock=stock,
+                            item_id=(card or {}).get("item_id"),
+                            wine_id=wine_id,
                         )
                         return
                 paid = self._paid_for(query.message, wine_id)
@@ -5912,24 +6145,9 @@ class TelegramBotHandler:
                     drunk=True, in_progress=False, guard=False,
                     wine_id=wine_id,
                 )
-                if not item_id:
-                    from integrations.copy import t as copy_t
-                    await _safe_edit(query,
-                        copy_t(
-                            self._empty_locale(query), "chat.drank",
-                            name=html.escape(str(name), quote=False),
-                            stock=result.get("stock_count", 0),
-                        ),
-                        parse_mode="HTML",
-                    )
-                    await self._celebrate(context, query.message.chat_id, result)
-                    return
-                text, markup = build_drank_view(
-                    name, result.get("stock_count", 0), item_id, wine_id=wine_id,
-                    locale=self._empty_locale(query),
-                )
-                await _safe_edit(query,
-                    text, parse_mode="HTML", reply_markup=markup,
+                await self._show_drank_card(
+                    query, api, name=name, stock=result.get("stock_count", 0),
+                    item_id=item_id, wine_id=wine_id,
                 )
                 await self._celebrate(context, query.message.chat_id, result)
             except StoreError:
@@ -5988,35 +6206,24 @@ class TelegramBotHandler:
                     drunk=drank, in_progress=False, guard=False,
                     logged_another=True, wine_id=wine_id,
                 )
-                if not item_id:
-                    from integrations.copy import t as copy_t
-                    await _safe_edit(query,
-                        copy_t(
-                            self._empty_locale(query), "chat.drank",
-                            name=html.escape(str(name), quote=False),
-                            stock=result.get("stock_count", 0),
-                        )
-                        if drank else f"📥 <b>Added:</b> {html.escape(str(name), quote=False)}",
-                        parse_mode="HTML",
-                        reply_markup=self._added_markup(wine_id, drank=drank),
-                    )
-                    await self._celebrate(context, query.message.chat_id, result)
-                    return
                 if drank:
-                    text, markup = build_drank_view(
-                        name, result.get("stock_count", 0), item_id, wine_id=wine_id,
-                        locale=self._empty_locale(query),
-                    )
-                    await _safe_edit(query,
-                        text, parse_mode="HTML", reply_markup=markup,
+                    await self._show_drank_card(
+                        query, api, name=name,
+                        stock=result.get("stock_count", 0),
+                        item_id=item_id, wine_id=wine_id,
                     )
                 else:
-                    await _safe_edit(query,
+                    extra = (
                         f"📥 <b>Added:</b> {name}\n"
-                        f"📊 In stock: {result.get('stock_count', 0)}",
-                        parse_mode="HTML",
-                        reply_markup=self._added_markup(wine_id),
+                        f"📊 In stock: {result.get('stock_count', 0)}"
                     )
+                    card = self._card_logged_item(query.message)
+                    markup = (
+                        self._committed_card_markup(api, card, drank=False)
+                        if card.get("grok_data")
+                        else self._added_markup(wine_id)
+                    )
+                    await self._edit_with_scan_notes(query, extra, markup, card=card)
                 await self._celebrate(context, query.message.chat_id, result)
             except StoreError:
                 logger.exception("[tap] log-another store")
@@ -6560,36 +6767,14 @@ class TelegramBotHandler:
             except Exception as e:
                 await _safe_edit(query,f"Error: {e}")
 
-        # --- Stock remove ---
+        # --- Stock remove (chooser: drank vs just remove) ---
         elif action == "out":
             wine_id = data["wine_id"]
-            try:
-                result = api.remove_stock(wine_id)
-                if "error" in result:
-                    await _safe_edit(query,f"⚠️ {result['error']}")
-                else:
-                    item_id = result.get("item_id")
-                    if item_id:
-                        undo_cb = _cb("ul", wine_id=wine_id, item_id=item_id)
-                    else:
-                        undo_cb = _cb("ur", wine_id=wine_id)
-                    keyboard = [[InlineKeyboardButton(
-                        "↩️ Undo", callback_data=undo_cb,
-                    )]]
-                    text = (
-                        f"📤 <b>Removed:</b> {result['wine_name']}\n"
-                        f"📊 In stock: {result['stock_count']}"
-                    )
-                    if item_id:
-                        text += f"\n\n{VOTE_PROMPT}"
-                        keyboard.append(vote_keyboard_row(item_id))
-                    await _safe_edit(query,
-                        text,
-                        parse_mode="HTML",
-                        reply_markup=InlineKeyboardMarkup(keyboard),
-                    )
-            except Exception as e:
-                await _safe_edit(query,f"Error: {e}")
+            _, session = self._get_browse_session(query)
+            original = "br" if session else "dt"
+            await self._offer_leave_choice(
+                query, wine_id, page=data.get("page", 0), original=original,
+            )
 
         # --- "It's a new/different wine" with a duplicate barcode ---
         elif action == "nw":
@@ -6612,7 +6797,7 @@ class TelegramBotHandler:
         elif action == "ua":
             wine_id = data["wine_id"]
             try:
-                result = api.remove_stock(wine_id)
+                result = api.remove_stock(wine_id, reason="removed")
                 if "error" in result:
                     await _safe_edit(query,f"⚠️ Could not undo: {result['error']}")
                 else:
@@ -6649,7 +6834,7 @@ class TelegramBotHandler:
             undo_ok = True
             try:
                 if original == "in":
-                    undone = api.remove_stock(wine_id)
+                    undone = api.remove_stock(wine_id, reason="removed")
                     if _stock_failed(undone):
                         undo_ok = False
                 else:
@@ -6980,43 +7165,15 @@ class TelegramBotHandler:
             except Exception as e:
                 await query.answer(f"Error: {e}", show_alert=True)
 
-        # --- Fridge: -1 stock ---
+        # --- Fridge: open drank vs just-remove chooser ---
         elif action == "-":
             wine_id = data["wine_id"]
             page = data.get("page", 0)
-            try:
-                result = api.remove_stock(wine_id)
-                if "error" in result:
-                    await query.answer(result["error"], show_alert=True)
-                    return
-                await query.answer(f"Removed: {result['wine_name']} ({result['stock_count']}x)")
-                # Try browse session first, fall back to legacy
-                session_key, session = self._get_browse_session(query)
-                if session:
-                    session.last_removed = {
-                        "wine_id": wine_id,
-                        "name": result.get("wine_name") or "that wine",
-                        "item_id": result.get("item_id"),
-                        "storage": result.get("storage"),
-                    }
-                    await self._refresh_browse_session(query, session_key, session)
-                else:
-                    wines = api.wines_in_stock()
-                    if not wines:
-                        text, kb = last_bottle_removed_view(
-                            wine_id, result.get("wine_name") or "that wine",
-                            item_id=result.get("item_id"),
-                        )
-                        await _safe_edit(query,
-                            text, reply_markup=kb, parse_mode="HTML",
-                        )
-                        return
-                    total_pages = max(1, (len(wines) + self.FRIDGE_PAGE_SIZE - 1) // self.FRIDGE_PAGE_SIZE)
-                    page = min(page, total_pages - 1)
-                    text, keyboard = self._build_fridge_page(wines, page=page)
-                    await _safe_edit(query,text, reply_markup=keyboard, parse_mode="HTML")
-            except Exception as e:
-                await query.answer(f"Error: {e}", show_alert=True)
+            _, session = self._get_browse_session(query)
+            original = "br" if session else "fr"
+            await self._offer_leave_choice(
+                query, wine_id, page=page, original=original,
+            )
 
         # --- Undo a recent remove/drink by restoring the same StorageItem ---
         elif action == "ul":
@@ -7074,10 +7231,28 @@ class TelegramBotHandler:
                     await query.answer(f"Put back: {name} ({stock}x)")
                     await self._refresh_browse_session(query, session_key, session)
                 else:
-                    await _safe_edit(query,
+                    from integrations.copy import t as copy_t
+                    locale = self._empty_locale(query)
+                    card = self._card_logged_item(query.message)
+                    extra = copy_t(
+                        locale, "chat.scan.put_back", stock=stock,
+                    ) if card.get("grok_data") else (
                         f"↩️ <b>Put back:</b> {name}\n"
-                        f"📊 In stock: {stock}",
-                        parse_mode="HTML",
+                        f"📊 In stock: {stock}"
+                    )
+                    markup = None
+                    if card.get("grok_data"):
+                        card = {**card, "item_id": None, "drunk": False,
+                                "committed": False, "stock_count": stock}
+                        self._touch_label_card(
+                            query.message, item_id=None, drunk=False,
+                            committed=False, stock_count=stock,
+                        )
+                        markup = self._committed_card_markup(
+                            api, card, drank=False,
+                        )
+                    await self._edit_with_scan_notes(
+                        query, extra, markup, card=card,
                     )
             except Exception as e:
                 if session:
@@ -7801,7 +7976,7 @@ class TelegramBotHandler:
                     query.message, wine_id=wine_id, wine_name=name,
                     linked=True, committed=True,
                 )
-                self._resolve_pending(api, barcode)
+                self._commit_pending(api, barcode, wine_id)
                 if stored != barcode:
                     self._resolve_pending(api, stored)
                 await self._prompt_where_to_store(
@@ -8158,6 +8333,7 @@ class TelegramBotHandler:
             if hits:
                 await self._start_drink_from_hits(
                     query, api, context, hits, locale=self.reply_locale(update),
+                    reason=parsed.reason,
                 )
                 return True
             # Real telegram.Update is frozen — never assign callback_query on it.
@@ -8173,6 +8349,7 @@ class TelegramBotHandler:
             return True
         return await self._typed_drink_named(
             update, context, api, query, parsed.query, parsed.location,
+            reason=parsed.reason,
         )
 
     def _typed_storage_name(self, api, location: str) -> str:
@@ -8186,7 +8363,7 @@ class TelegramBotHandler:
 
     async def _typed_drink_named(
         self, update, context, api, query, query_name: str, location: str = "",
-        locale: str | None = None,
+        locale: str | None = None, reason: str = "drank",
     ) -> bool:
         if query is None:
             query = _as_edit_query(update)
@@ -8212,12 +8389,14 @@ class TelegramBotHandler:
         if len(hits) == 1:
             await _safe_edit(
                 query,
-                _confirm_drink_text(hits[0], locale),
+                _confirm_drink_text(hits[0], locale, reason=reason),
                 parse_mode="HTML",
-                reply_markup=_confirm_drink_markup(hits[0]["id"]),
+                reply_markup=_confirm_drink_markup(hits[0]["id"], reason=reason),
             )
             return True
-        await self._offer_drink_picks(query, hits, confirm=True, locale=locale)
+        await self._offer_drink_picks(
+            query, hits, confirm=True, locale=locale, reason=reason,
+        )
         return True
 
     async def _typed_drink_no_match(
@@ -8261,42 +8440,109 @@ class TelegramBotHandler:
 
     async def _offer_drink_picks(
         self, query, wines: list[dict], *, confirm: bool = False, locale: str = "en",
+        reason: str = "drank",
     ):
         from integrations.copy import t as copy_t
         keyboard = []
         action = "dc" if confirm else "dx"
+        original = "rm" if reason == "removed" else ""
         for wine in wines[:8]:
             keyboard.append([InlineKeyboardButton(
                 _drink_choice_label(wine),
-                callback_data=_cb(action, wine_id=wine["id"]),
+                callback_data=_cb(action, wine_id=wine["id"], original=original),
             )])
         keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data=_cb("x"))])
+        which = "chat.remove.which" if reason == "removed" else "chat.drink.which"
         await _safe_edit(
             query,
-            copy_t(locale, "chat.drink.which"),
+            copy_t(locale, which),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
 
     async def _start_drink_from_hits(
         self, query, api, context, hits: list[dict], locale: str = "en",
+        reason: str = "drank",
     ):
         if len(hits) == 1:
-            await self._drink_existing(query, api, context, hits[0]["id"])
+            await self._drink_existing(
+                query, api, context, hits[0]["id"], reason=reason,
+            )
             return
-        await self._offer_drink_picks(query, hits, locale=locale)
+        await self._offer_drink_picks(query, hits, locale=locale, reason=reason)
+
+    async def _offer_leave_choice(self, query, wine_id: int, *, page: int = 0,
+                                  original: str = ""):
+        """Ask Drank one vs Just remove before taking a bottle off the list."""
+        from integrations.copy import t as copy_t
+        locale = self._empty_locale(query)
+        name = "this bottle"
+        try:
+            api = self._get_api(query)
+            detail = api.get_wine_detail(wine_id)
+            if isinstance(detail, dict) and detail.get("name"):
+                name = detail["name"]
+        except Exception:
+            pass
+        await _safe_edit(
+            query,
+            copy_t(
+                locale, "chat.remove.choice",
+            ) + f"\n\n<b>{html.escape(str(name), quote=False)}</b>",
+            parse_mode="HTML",
+            reply_markup=_stock_leave_markup(
+                wine_id, page=page, original=original,
+            ),
+        )
+
+    async def _cancel_leave_choice(self, query, api, data: dict):
+        session_key, session = self._get_browse_session(query)
+        if session:
+            await self._refresh_browse_session(query, session_key, session)
+            return
+        original = data.get("original") or ""
+        wine_id = data.get("wine_id")
+        if original == "dt" and wine_id:
+            try:
+                wine = api.get_wine_detail(wine_id) or {}
+            except Exception:
+                wine = {}
+            if wine:
+                text, keyboard = self._build_detail_card(wine, api=api)
+                await _safe_edit(
+                    query, text, reply_markup=keyboard, parse_mode="HTML",
+                )
+                return
+        page = data.get("page", 0)
+        wines = api.wines_in_stock()
+        if not wines:
+            empty_text, empty_kb = empty_cellar(locale=self._empty_locale(query))
+            await _safe_edit(
+                query, empty_text, reply_markup=empty_kb, parse_mode="HTML",
+            )
+            return
+        total_pages = max(1, (len(wines) + self.FRIDGE_PAGE_SIZE - 1) // self.FRIDGE_PAGE_SIZE)
+        page = min(page, total_pages - 1)
+        text, keyboard = self._build_fridge_page(wines, page=page)
+        await _safe_edit(query, text, reply_markup=keyboard, parse_mode="HTML")
 
     async def _drink_existing(
         self, query, api, context, wine_id: int, *, storage_name: str | None = None,
+        reason: str = "drank",
     ):
-        """Remove one in-stock bottle and show the usual drank card."""
+        """Remove one in-stock bottle and show the drank or just-removed card."""
         if storage_name is None:
             try:
-                detail = api.get_wine_detail(wine_id) or {}
+                detail = api.get_wine_detail(wine_id)
             except Exception:
                 detail = {}
+            if not isinstance(detail, dict):
+                detail = {}
             places = []
-            for item in detail.get("items") or []:
+            items = detail.get("items") or []
+            if not isinstance(items, list):
+                items = []
+            for item in items:
                 name = item.get("storage") or ""
                 if name and name not in places:
                     places.append(name)
@@ -8309,9 +8555,13 @@ class TelegramBotHandler:
                     s.get("name"): s.get("id")
                     for s in storages or [] if isinstance(s, dict)
                 }
+                reason_code = "rm" if reason == "removed" else ""
                 keyboard = [[InlineKeyboardButton(
                     name,
-                    callback_data=_cb("ds", wine_id=wine_id, page=ids.get(name) or 0),
+                    callback_data=_cb(
+                        "ds", wine_id=wine_id, page=ids.get(name) or 0,
+                        original=reason_code,
+                    ),
                 )] for name in places]
                 keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data=_cb("x"))])
                 from integrations.copy import t as copy_t
@@ -8326,7 +8576,9 @@ class TelegramBotHandler:
             if places:
                 storage_name = places[0]
         try:
-            result = api.remove_stock(wine_id, storage_name=storage_name)
+            result = api.remove_stock(
+                wine_id, storage_name=storage_name, reason=reason,
+            )
         except Exception:
             from integrations.copy import t as copy_t
             chat_id = str(getattr(query.message, "chat_id", "") or "")
@@ -8334,7 +8586,7 @@ class TelegramBotHandler:
             return
         if not isinstance(result, dict) or result.get("error"):
             err = (result or {}).get("error") if isinstance(result, dict) else None
-            if err and "no stock" in str(err).lower():
+            if reason != "removed" and err and "no stock" in str(err).lower():
                 try:
                     result = api.add_stock(wine_id, drank=True)
                 except Exception:
@@ -8343,7 +8595,9 @@ class TelegramBotHandler:
                     await _safe_edit(query, copy_t(self.reply_locale(chat_id=chat_id), "chat.err.generic"))
                     return
                 if isinstance(result, dict) and not result.get("error"):
-                    await self._show_drank_result(query, context, result, wine_id)
+                    await self._show_leave_result(
+                        query, context, result, wine_id, reason=reason,
+                    )
                     return
             from integrations.copy import t as copy_t
             chat_id = str(getattr(query.message, "chat_id", "") or "")
@@ -8355,35 +8609,44 @@ class TelegramBotHandler:
             )
             await _safe_edit(query, copy_t(locale, key))
             return
-        await self._show_drank_result(query, context, result, wine_id)
+        await self._show_leave_result(query, context, result, wine_id, reason=reason)
 
     async def _show_drank_result(self, query, context, result: dict, wine_id: int):
+        await self._show_leave_result(query, context, result, wine_id, reason="drank")
+
+    async def _show_leave_result(
+        self, query, context, result: dict, wine_id: int, *, reason: str = "drank",
+    ):
         name = result.get("wine_name") or "that wine"
         item_id = result.get("item_id")
         stock = result.get("stock_count", 0)
+        drunk = reason != "removed"
         self._touch_label_card(
             query.message, item_id=item_id, wine_name=name,
-            stock_count=stock, drunk=True, in_progress=False, guard=False,
+            stock_count=stock, drunk=drunk, in_progress=False, guard=False,
             wine_id=wine_id,
         )
-        locale = self._empty_locale(query)
-        if item_id:
-            text, markup = build_drank_view(
-                name, stock, item_id, wine_id=wine_id, locale=locale,
+        api = self._get_api(query)
+        if drunk:
+            await self._show_drank_card(
+                query, api, name=name, stock=stock, item_id=item_id, wine_id=wine_id,
             )
-            await _safe_edit(query, text, parse_mode="HTML", reply_markup=markup)
         else:
             from integrations.copy import t as copy_t
-            await _safe_edit(
-                query,
-                copy_t(
-                    locale,
-                    "chat.drank",
-                    name=html.escape(str(name), quote=False),
-                    stock=stock,
-                ),
-                parse_mode="HTML",
-            )
+            locale = self._empty_locale(query)
+            card = self._card_logged_item(query.message)
+            if card.get("grok_data"):
+                extra = copy_t(
+                    locale, "chat.removed",
+                    name=html.escape(str(name), quote=False), stock=stock,
+                )
+                markup = self._committed_card_markup(api, card, drank=False)
+                await self._edit_with_scan_notes(query, extra, markup, card=card)
+            else:
+                text, markup = build_removed_view(
+                    name, stock, item_id, wine_id=wine_id, locale=locale,
+                )
+                await _safe_edit(query, text, parse_mode="HTML", reply_markup=markup)
         try:
             await self._celebrate(context, query.message.chat_id, result)
         except Exception:
@@ -8518,7 +8781,12 @@ class TelegramBotHandler:
         api = self._get_api(update)
         entry = self._get_pending(api, pending_key)
         chat_id = str(update.effective_chat.id)
-        if entry.get("wine_id") or not self._is_pending(api, pending_key):
+        expired = (
+            not entry
+            or (time.time() - entry.get("time", 0)) >= PENDING_TIMEOUT_SECONDS
+        )
+        committed = bool(entry.get("committed") or entry.get("wine_id"))
+        if expired or (not committed and not self._is_pending(api, pending_key)):
             getattr(self, "_await_side_photo", {}).pop(chat_id, None)
             getattr(self, "_pending_side_bytes", {}).pop(chat_id, None)
             edit = getattr(status_msg, "edit_text", None)
@@ -8555,6 +8823,12 @@ class TelegramBotHandler:
         )
         getattr(self, "_await_side_photo", {}).pop(chat_id, None)
         getattr(self, "_pending_side_bytes", {}).pop(chat_id, None)
+        wine_id = entry.get("wine_id") or self._get_pending(api, pending_key).get("wine_id")
+        if wine_id:
+            await self._attach_side_to_wine(
+                status_msg, api, pending_key, wine_id, merged, back_bytes,
+            )
+            return
         if str(pending_key).startswith("_"):
             await self._handle_triage_label(
                 status_msg, merged,
@@ -8564,12 +8838,81 @@ class TelegramBotHandler:
         else:
             await self._show_barcode_label_confirm(status_msg, merged, pending_key, api)
 
+    async def _attach_side_to_wine(
+        self, status_msg, api, pending_key, wine_id, merged, back_bytes,
+    ):
+        """Upload the back as LB and fill blanks after Add/Drank already created the wine."""
+        if back_bytes:
+            try:
+                api.upload_wine_image(wine_id, back_bytes, image_type="LB")
+            except Exception as e:
+                logger.warning("[PHOTO] Failed to upload back image: %s", e)
+        try:
+            current = api.get_wine_detail(wine_id) or {}
+        except Exception:
+            current = {}
+        incoming = _clean_wine_data(merged)
+        grok_bc = merged.get("barcode")
+        if grok_bc:
+            incoming["barcode"] = grok_bc
+        fills, _overwrites = proposed_wine_update(current, incoming)
+        if fills:
+            try:
+                api.update_wine(wine_id, fills)
+            except Exception as e:
+                logger.warning("[PHOTO] could not fill fields on wine #%s: %s", wine_id, e)
+        card_key = self._card_key(status_msg) if status_msg else ""
+        card = dict(self._label_cards.get(card_key) or {})
+        if not card.get("wine_id"):
+            for existing_key, existing in list(self._label_cards.items()):
+                if isinstance(existing, dict) and existing.get("pending_key") == pending_key:
+                    card = dict(existing)
+                    card_key = existing_key
+                    break
+        card["grok_data"] = merged
+        card["pending_key"] = pending_key
+        card["wine_id"] = wine_id
+        if card_key:
+            self._label_cards[card_key] = card
+        extra = "📸 Attached the other side."
+        from integrations.copy import t as copy_t
+        chat_id = str(getattr(status_msg, "chat_id", "") or "")
+        locale = self.reply_locale(chat_id=chat_id) if chat_id else "en"
+        if card.get("drunk"):
+            extra = (
+                copy_t(locale, "chat.scan.drank", stock=card.get("stock_count") or 0)
+                + "\n📸 Attached the other side."
+            )
+            if card.get("item_id"):
+                extra += "\n\n" + (
+                    _vote_thanks(card["vote"], locale)
+                    if card.get("vote") else _vote_prompt(locale)
+                )
+            markup = self._committed_card_markup(api, card, drank=True)
+        elif card.get("committed") or card.get("item_id"):
+            extra = (
+                copy_t(locale, "chat.scan.added", stock=card.get("stock_count") or 0)
+                + "\n📸 Attached the other side."
+            )
+            markup = self._committed_card_markup(api, card, drank=False)
+        else:
+            markup = self._committed_card_markup(api, card, drank=bool(card.get("drunk")))
+        text = _with_scan_notes(card, extra)
+        edit = getattr(status_msg, "edit_text", None)
+        try:
+            if callable(edit):
+                await edit(text, parse_mode="HTML", reply_markup=markup)
+            else:
+                await _safe_edit(status_msg, text, parse_mode="HTML", reply_markup=markup)
+        except Exception as e:
+            logger.info("[PHOTO] committed side-photo card edit failed: %s", e)
+
     async def _maybe_handle_extra_label_photo(self, update, photo_data: bytes) -> bool:
         try:
             api = self._get_api(update)
         except Exception:
             return False
-        cards = self._open_label_cards(api)
+        cards = self._open_label_cards(api, include_committed=True)
         if len(cards) != 1:
             return False
         barcode, data = cards[0]
@@ -9384,16 +9727,19 @@ class TelegramBotHandler:
         text = LABEL_HEADER + _grok_summary(grok_data) + suffix + pending_note
         await status_msg.edit_text(text, parse_mode="HTML", reply_markup=markup)
 
-        if not existing:
-            key = self._card_key(status_msg)
-            if len(self._label_cards) > 200:
-                self._label_cards.pop(next(iter(self._label_cards)), None)
-            self._label_cards[key] = {
-                "suffix": suffix,
-                "looking": False,
-                "drunk": False,
-                "wine": _taste_wine(grok_data),
-            }
+        key = self._card_key(status_msg)
+        if len(self._label_cards) > 200:
+            self._label_cards.pop(next(iter(self._label_cards)), None)
+        prev = dict(self._label_cards.get(key) or {})
+        prev.update({
+            "suffix": suffix,
+            "looking": prev.get("looking", False),
+            "drunk": prev.get("drunk", False),
+            "grok_data": grok_data,
+            "pending_key": temp_key,
+            "wine": _taste_wine(grok_data),
+        })
+        self._label_cards[key] = prev
 
         if wants_refs and not reuse_key:
             self._kick_label_refs(
@@ -9483,6 +9829,7 @@ class TelegramBotHandler:
         card = self._label_cards.get(key) or {"looking": False, "drunk": False}
         card["suffix"] = suffix
         card["pending_lookup"] = True
+        card["grok_data"] = grok_data
         if pending_key:
             card["pending_key"] = pending_key
             with self._lock:
@@ -9549,14 +9896,26 @@ class TelegramBotHandler:
             "suffix": "", "looking": False, "drunk": False, "committed": False,
         })
         entry["pending_lookup"] = False
+        entry["grok_data"] = grok_data
+        stored = entry.get("pending_key")
+        if stored:
+            self._update_pending(api, stored, grok_merged=dict(
+                (self._get_pending(api, stored) or {}).get("grok_merged") or {},
+                **{k: grok_data[k] for k in (
+                    "critic_score", "vivino_rating", "category_rating",
+                    "market_price", "market_price_currency",
+                    "reference_confidence", "reference_lookup",
+                ) if k in grok_data}
+            ))
         self._label_cards[key] = entry
         pending_gone = False
-        stored = entry.get("pending_key")
         if entry.get("had_pending") and stored:
             with self._lock:
-                pending_gone = stored not in self.pending_store
+                pending = self.pending_store.get(self._pkey(api, stored) if stored else "")
+                pending_gone = pending is None
         keep_card = entry.get("looking") or entry.get("listed")
-        if entry.get("drunk") or entry.get("committed") or (pending_gone and not keep_card):
+        acted = entry.get("drunk") or entry.get("committed")
+        if acted or (pending_gone and not keep_card):
             # User already tapped Add / Drank this. Do not resurrect those
             # buttons over the storage picker — apply the search we already paid for.
             logger.info(
@@ -9580,6 +9939,13 @@ class TelegramBotHandler:
                     self._kick_enrich(
                         wine_id, status_msg.chat_id, api, grok_data.get("name", ""),
                     )
+            # Paint only once stock is logged. A committed Add still showing
+            # the fridge picker has no item_id yet — do not overwrite it.
+            finished = entry.get("drunk") or entry.get("item_id")
+            if finished and not entry.get("in_progress"):
+                await self._paint_enriched_committed_card(
+                    status_msg, api, grok_data, entry,
+                )
             return
         self._label_cards.pop(key, None)
         text = LABEL_HEADER + _grok_summary(grok_data) + entry["suffix"]
@@ -9594,6 +9960,46 @@ class TelegramBotHandler:
             await status_msg.edit_text(text, parse_mode="HTML", reply_markup=markup)
         except Exception as e:
             logger.info(f"[label-refs] card edit failed: {e}")
+
+    async def _paint_enriched_committed_card(self, status_msg, api, grok_data, entry):
+        """Patch ratings into an Add/Drank card without restoring one-shot buttons."""
+        from integrations.copy import t as copy_t
+        locale = "en"
+        chat_id = str(getattr(status_msg, "chat_id", "") or "")
+        if chat_id:
+            try:
+                locale = self.reply_locale(chat_id=chat_id)
+            except Exception:
+                locale = "en"
+        stock = entry.get("stock_count") or 0
+        name = entry.get("wine_name") or grok_data.get("name") or "that wine"
+        if entry.get("drunk"):
+            extra = copy_t(locale, "chat.scan.drank", stock=stock)
+            if entry.get("item_id"):
+                extra += "\n\n" + (
+                    _vote_thanks(entry["vote"], locale)
+                    if entry.get("vote") else _vote_prompt(locale)
+                )
+            markup = self._committed_card_markup(api, entry, drank=True)
+        else:
+            extra = copy_t(locale, "chat.scan.added", stock=stock)
+            markup = getattr(status_msg, "reply_markup", None)
+            if markup is None or entry.get("item_id"):
+                markup = self._committed_card_markup(api, entry, drank=False)
+        text = _with_scan_notes(
+            {**entry, "grok_data": grok_data}, extra,
+        )
+        try:
+            await status_msg.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        except Exception as e:
+            logger.info(f"[label-refs] committed card edit failed: {e}")
+            try:
+                await self._app.bot.send_message(
+                    chat_id=status_msg.chat_id, text=text, parse_mode="HTML",
+                    reply_markup=markup,
+                )
+            except Exception as send_err:
+                logger.info(f"[label-refs] committed follow-up failed: {send_err}")
 
     async def _handle_label_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE,
                                    barcode: str, photo_data: bytes):
