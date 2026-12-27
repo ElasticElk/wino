@@ -66,6 +66,35 @@ def session_key(chat_id) -> str:
     return f"{FIX_PREFIX}{chat_id}"
 
 
+def snapshot_deferred_refs(grok_data: dict | None, generation: int) -> dict:
+    """Reference fields to apply later if Cancel restores this generation."""
+    refs = {"generation": int(generation or 0)}
+    for key in REF_KEYS:
+        if grok_data and key in grok_data:
+            refs[key] = grok_data[key]
+    return refs
+
+
+def merge_deferred_refs(pending: dict | None) -> dict:
+    """Fold matching deferred_refs into grok_merged, then drop them."""
+    pending = dict(pending or {})
+    refs = pending.get("deferred_refs")
+    if not isinstance(refs, dict):
+        pending["deferred_refs"] = None
+        return pending
+    gen = int(pending.get("fix_generation") or 0)
+    if int(refs.get("generation") or 0) != gen:
+        pending["deferred_refs"] = None
+        return pending
+    grok = dict(pending.get("grok_merged") or {})
+    for key in REF_KEYS:
+        if key in refs:
+            grok[key] = refs[key]
+    pending["grok_merged"] = grok
+    pending["deferred_refs"] = None
+    return pending
+
+
 def insert_fix_details(keyboard, barcode: str = "", wine_id=None):
     """Put Fix details after Drank this, or just above That's the wrong wine."""
     row = [_fix_details_button(barcode=barcode, wine_id=wine_id)]
@@ -251,6 +280,7 @@ class FixFlow:
         started = data.get("time") or 0
         if started and (time.time() - started) >= FIX_TTL_SECONDS:
             self.clear_session(chat_id)
+            self._release_scan_prompt(data)
             return None
         return data
 
@@ -273,12 +303,40 @@ class FixFlow:
     def abandon(self, chat_id) -> bool:
         session = self.get_session(chat_id)
         gone = self.clear_session(chat_id) is not None
-        if session and session.get("kind") == "scan":
-            self._set_fix_prompt_open(
-                None, session.get("barcode") or "", False,
-                household_id=session.get("household_id"),
-            )
+        self._release_scan_prompt(session)
         return gone
+
+    def _release_scan_prompt(self, session, api=None):
+        """Drop fix_prompt_open and fold deferred ratings onto the pending card."""
+        if not session or session.get("kind") != "scan":
+            return
+        barcode = session.get("barcode") or ""
+        household_id = session.get("household_id")
+        if not barcode:
+            return
+        if api is not None:
+            pending = merge_deferred_refs(self.handler._get_pending(api, barcode) or {})
+            self.handler._update_pending(
+                api, barcode,
+                grok_merged=pending.get("grok_merged") or {},
+                deferred_refs=None,
+                fix_prompt_open=False,
+            )
+            return
+        from integrations.telegram_bot import pending_key
+
+        key = (
+            barcode if str(barcode).startswith("_")
+            else pending_key(household_id, barcode)
+        )
+        with self.handler._lock:
+            entry = self.handler.pending_store.get(key)
+            if isinstance(entry, dict):
+                merged = merge_deferred_refs(entry)
+                entry.update(merged)
+                entry["fix_prompt_open"] = False
+                entry["deferred_refs"] = None
+                self.handler.pending_store[key] = entry
 
     def _set_fix_prompt_open(self, api, barcode: str, value: bool, household_id=None):
         if not barcode:
@@ -410,13 +468,22 @@ class FixFlow:
         )
 
     async def cancel(self, query, api) -> None:
-        from integrations.telegram_bot import _safe_edit
+        from integrations.telegram_bot import _parse_cb, _safe_edit
 
         chat_id = str(getattr(query.message, "chat_id", "") or "")
         loc = self.locale(chat_id=chat_id)
+        button = _parse_cb(getattr(query, "data", "") or "")
         session = self.get_session(chat_id)
         self.clear_session(chat_id)
         if not session:
+            self._release_scan_prompt(
+                {
+                    "kind": "scan",
+                    "barcode": button.get("barcode") or "",
+                    "household_id": getattr(api, "household_id", None),
+                },
+                api=api,
+            )
             await _safe_edit(query, t(loc, "fix.expired"))
             return
         if session.get("kind") == "saved" and session.get("wine_id"):
@@ -430,9 +497,17 @@ class FixFlow:
                 return
             await _safe_edit(query, t(loc, "fix.expired"))
             return
-        barcode = session.get("barcode") or ""
-        self._set_fix_prompt_open(api, barcode, False)
-        pending = self.handler._get_pending(api, barcode) if barcode else {}
+        barcode = session.get("barcode") or button.get("barcode") or ""
+        pending = merge_deferred_refs(
+            self.handler._get_pending(api, barcode) if barcode else {},
+        )
+        if barcode:
+            self.handler._update_pending(
+                api, barcode,
+                grok_merged=pending.get("grok_merged") or {},
+                deferred_refs=None,
+                fix_prompt_open=False,
+            )
         grok = dict(pending.get("grok_merged") or {})
         if grok and barcode:
             await self._rerender_scan(query, api, grok, barcode, kick_refs=False)
@@ -629,7 +704,7 @@ class FixFlow:
             photos["photo_data"] = pending["photo_data"]
         fields = {
             "grok_merged": grok, "fix_generation": gen, "time": time.time(),
-            "fix_prompt_open": False,
+            "fix_prompt_open": False, "deferred_refs": None,
         }
         fields.update(photos)
         if barcode:

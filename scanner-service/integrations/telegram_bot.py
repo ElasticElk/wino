@@ -10487,18 +10487,25 @@ class TelegramBotHandler:
         })
         stored = entry.get("pending_key")
         pending_row = self._get_pending(api, stored) if stored else {}
-        if pending_row.get("fix_prompt_open"):
-            logger.info("[label-refs] skip while Fix details prompt is open")
-            return
         started_gen = int((grok_data or {}).get("_fix_generation") or 0)
         current_gen = int((pending_row or {}).get("fix_generation") or 0)
         started_name = str((grok_data or {}).get("name") or "").strip()
         current_name = str(
             ((pending_row or {}).get("grok_merged") or {}).get("name") or ""
         ).strip()
-        if current_gen != started_gen or (
+        stale = current_gen != started_gen or (
             started_name and current_name and current_name != started_name
-        ):
+        )
+        if pending_row.get("fix_prompt_open"):
+            if stored and not stale:
+                from integrations.telegram_fix import snapshot_deferred_refs
+
+                refs = snapshot_deferred_refs(grok_data, started_gen)
+                if len(refs) > 1:
+                    self._update_pending(api, stored, deferred_refs=refs)
+            logger.info("[label-refs] skip while Fix details prompt is open")
+            return
+        if stale:
             logger.info(
                 "[label-refs] skip stale lookup gen=%s now=%s name=%r vs %r",
                 started_gen, current_gen, started_name, current_name,

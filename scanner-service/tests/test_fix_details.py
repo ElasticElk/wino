@@ -15,8 +15,10 @@ from integrations.telegram_bot import (
 )
 from integrations.telegram_fix import (
     FIX_DETAILS,
+    FIX_TTL_SECONDS,
     apply_correction,
     insert_fix_details,
+    merge_deferred_refs,
     session_key,
     update_payload,
     wine_as_current,
@@ -661,6 +663,20 @@ async def test_enrich_does_not_overwrite_open_fix_prompt():
     merged = handler.pending_store[pending_key]["grok_merged"]
     assert merged["name"] == "Wrong Cuvée"
     assert merged.get("critic_score") != 77
+    deferred = handler.pending_store[pending_key].get("deferred_refs") or {}
+    assert deferred.get("critic_score") == 77
+    assert deferred.get("vivino_rating") == 3.1
+
+
+def test_merge_deferred_refs_ignores_other_generation():
+    pending = {
+        "fix_generation": 1,
+        "grok_merged": dict(WRONG),
+        "deferred_refs": {"generation": 0, "critic_score": 77},
+    }
+    out = merge_deferred_refs(pending)
+    assert out["grok_merged"].get("critic_score") != 77
+    assert out.get("deferred_refs") is None
 
 
 @pytest.mark.asyncio
@@ -754,3 +770,115 @@ async def test_reuse_key_skips_refs_unless_forced():
         status, grok, reuse_key="_label_1", api=api, kick_refs=True, force_refs=True,
     )
     handler._kick_label_refs.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_deferred_lookup_shows_ratings():
+    api = MagicMock()
+    api.household_id = 1
+    gate = threading.Event()
+
+    def slow_lookup(name, *a, **kw):
+        gate.wait(timeout=2)
+        return {
+            "updated": True, "critic_score": 77, "vivino_rating": 3.1,
+            "confidence": "high",
+        }
+
+    api.lookup_references.side_effect = slow_lookup
+    handler = _handler(api)
+    status = _status_msg()
+    await handler._handle_triage_label(status, dict(WRONG), photo_data=b"FRONT")
+    pending_key = next(k for k in handler.pending_store if str(k).startswith("_label_"))
+    tap, query = _tap(_cb("fx", barcode=pending_key))
+    await handler._handle_callback(tap, MagicMock())
+    assert "Fix details" in query.edit_message_text.call_args.args[0]
+    gate.set()
+    await _drain()
+    assert handler.pending_store[pending_key].get("fix_prompt_open") is True
+    assert (handler.pending_store[pending_key].get("deferred_refs") or {}).get(
+        "critic_score",
+    ) == 77
+
+    cancel, cancel_q = _tap(_cb("fxc", barcode=pending_key))
+    await handler._handle_callback(cancel, MagicMock())
+    text = cancel_q.edit_message_text.call_args.args[0]
+    assert "Wrong Cuvée" in text
+    assert "77" in text
+    assert "3.1" in text
+    assert ADD_TO_CELLAR in _labels(
+        cancel_q.edit_message_text.call_args.kwargs.get("reply_markup")
+    )
+    pending = handler.pending_store[pending_key]
+    assert pending.get("fix_prompt_open") is False
+    assert pending.get("deferred_refs") in (None, {})
+    assert pending["grok_merged"].get("critic_score") == 77
+
+
+@pytest.mark.asyncio
+async def test_correction_drops_deferred_refs():
+    api = MagicMock()
+    api.household_id = 1
+    handler = _handler(api)
+    handler._correct_callback = lambda *a, **k: dict(CORRECTED)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": dict(WRONG),
+        "deferred_refs": {"generation": 0, "critic_score": 77, "vivino_rating": 3.1},
+        "fix_prompt_open": True,
+        "time": time.time(),
+        "household_id": 1,
+        "barcode": "_label_1",
+    }
+    tap, _query = _tap(_cb("fx", barcode="_label_1"))
+    await handler._handle_callback(tap, MagicMock())
+    update, _status = _text("Jar From Dirt")
+    await handler._fix_flow().on_text(update, update.message.text)
+    await _drain()
+    pending = handler.pending_store["_label_1"]
+    assert pending.get("deferred_refs") in (None, {})
+    assert pending.get("fix_prompt_open") is False
+    assert pending["grok_merged"]["name"] == "Jar From Dirt"
+    assert pending["grok_merged"].get("critic_score") != 77
+
+
+def test_expired_fix_session_clears_prompt_flag():
+    api = MagicMock()
+    api.household_id = 1
+    handler = _handler(api)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": dict(WRONG),
+        "fix_prompt_open": True,
+        "deferred_refs": {"generation": 0, "critic_score": 77, "vivino_rating": 3.1},
+        "time": time.time(),
+        "household_id": 1,
+        "barcode": "_label_1",
+    }
+    handler._fix_flow().set_session(
+        4242, kind="scan", barcode="_label_1", household_id=1,
+    )
+    handler.pending_store[session_key(4242)]["time"] = time.time() - FIX_TTL_SECONDS - 1
+    assert handler._fix_flow().get_session(4242) is None
+    pending = handler.pending_store["_label_1"]
+    assert pending.get("fix_prompt_open") is False
+    assert pending["grok_merged"].get("critic_score") == 77
+    assert pending.get("deferred_refs") in (None, {})
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_expiry_clears_prompt_flag():
+    api = MagicMock()
+    api.household_id = 1
+    handler = _handler(api)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": dict(WRONG),
+        "fix_prompt_open": True,
+        "time": time.time(),
+        "household_id": 1,
+        "barcode": "_label_1",
+    }
+    cancel, cancel_q = _tap(_cb("fxc", barcode="_label_1"))
+    await handler._handle_callback(cancel, MagicMock())
+    assert "timed out" in cancel_q.edit_message_text.call_args.args[0].lower() or (
+        "uitgeloop" in cancel_q.edit_message_text.call_args.args[0].lower()
+    )
+    assert handler.pending_store["_label_1"].get("fix_prompt_open") is False
