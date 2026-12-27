@@ -40,6 +40,19 @@ logger = logging.getLogger(__name__)
 
 PENDING_TIMEOUT_SECONDS = 600  # 10 minutes
 TYPED_ADD_TTL = 3600  # typed "confirm"/"add" still finds the card for an hour
+# After Add, "Who makes this?" stays bound to the card across a restart.
+PRODUCER_WAIT_TTL = 30 * 60
+# Unprompted capture from an open card's producer hint: short, so a forgotten
+# card does not steal later cellar searches. A swipe-reply to that card uses
+# the pending timeout instead — the person aimed at the prompt.
+PRODUCER_HINT_TTL = 5 * 60
+MAX_PRODUCER_WORDS = 8
+MAX_PRODUCER_WORDS_SWIPE = 12
+_PRODUCER_QUERY_START = re.compile(
+    r"^(what|where|which|why|when|do|does|did|is|are|can|could|would|will|should|"
+    r"wat|waar|watter|hoekom|wanneer|hoeveel)\b",
+    re.IGNORECASE,
+)
 TYPED_ADD_RE = re.compile(
     r"^(confirm|add|add it|add to cellar|yes|ok|\u2705)\W*$",
     re.IGNORECASE,
@@ -1516,14 +1529,22 @@ def _suggested_producer(name: str) -> str:
     return ""
 
 
-def _plausible_producer(text: str) -> bool:
-    """Reject questions and long sentences so they fall through to search."""
+def _plausible_producer(text: str, *, swipe: bool = False) -> bool:
+    """Reject questions and long sentences so they fall through to search.
+
+    Estate names run to 5–7 words. A swipe-reply at the producer hint is a
+    stronger signal, so it allows a few more. Slash commands, question marks,
+    interrogative starters and typed add/drink phrases still fall through.
+    """
     raw = (text or "").strip()
     if len(raw) < 2 or raw.startswith("/") or "?" in raw:
         return False
     if TYPED_ADD_RE.match(raw) or parse_typed_stock(raw):
         return False
-    return len(raw.split()) < 5
+    if _PRODUCER_QUERY_START.match(raw):
+        return False
+    limit = MAX_PRODUCER_WORDS_SWIPE if swipe else MAX_PRODUCER_WORDS
+    return 0 < len(raw.split()) <= limit
 
 
 def _who_makes_keyboard(barcode: str, guess: str = "") -> InlineKeyboardMarkup:
@@ -5539,12 +5560,25 @@ class TelegramBotHandler:
                 self._log_tap_early(tap_action, "no_producer", barcode, tap_chat)
                 guess = _suggested_producer(merged.get("name") or "")
                 chat_id = str(tap_chat or "")
+                card_key = self._card_key(query.message) if query.message else ""
+                prompted_at = time.time()
                 if chat_id:
                     self._await_producer[chat_id] = {
                         "barcode": barcode,
-                        "time": time.time(),
-                        "card_key": self._card_key(query.message) if query.message else "",
+                        "time": prompted_at,
+                        "card_key": card_key,
                     }
+                self._update_pending(
+                    api, barcode,
+                    await_producer=True, await_producer_at=prompted_at,
+                    card_key=card_key,
+                )
+                if query.message:
+                    self._touch_label_card(
+                        query.message,
+                        await_producer=True, await_producer_at=prompted_at,
+                        pending_key=barcode,
+                    )
                 await _safe_edit(
                     query,
                     WHO_MAKES_THIS,
@@ -6345,6 +6379,11 @@ class TelegramBotHandler:
             # the buttons. If a reference lookup is still running it will
             # re-render this same text with the ratings added.
             key = self._card_key(query.message) if query.message else ""
+            looked = dict(self._label_cards.get(key) or {})
+            look_barcode = looked.get("pending_key") or ""
+            self._clear_producer_wait(str(tap_chat or ""), api, barcode=look_barcode)
+            if look_barcode:
+                self._update_pending(api, look_barcode, looking=True, missing_producer=False)
             entry = self._touch_label_card(query.message, looking=True)
             wine = (entry or {}).get("wine") or {}
             try:
@@ -6368,6 +6407,9 @@ class TelegramBotHandler:
         if action == "wr":
             # Photo/barcode read was the wrong wine — accept a typed name next.
             barcode = data.get("barcode", "")
+            self._clear_producer_wait(str(tap_chat or ""), api, barcode=barcode)
+            if barcode:
+                self._update_pending(api, barcode, wrong=True, missing_producer=False)
             grok = {}
             pending = {}
             if barcode:
@@ -6393,6 +6435,7 @@ class TelegramBotHandler:
 
         if action == "x":
             barcode = data.get("barcode", "")
+            self._clear_producer_wait(str(tap_chat or ""), api, barcode=barcode)
             if barcode:
                 self._resolve_pending(api, barcode)
             await _safe_edit(query,"Cancelled.")
@@ -8776,34 +8819,335 @@ class TelegramBotHandler:
         except Exception:
             pass
 
-    async def _maybe_take_producer(self, update, text: str, context=None) -> bool:
-        """Fill a missing producer after 'Who makes this?' and create the wine."""
-        chat_id = str(update.effective_chat.id)
-        pending = getattr(self, "_await_producer", {}).get(chat_id)
+    def _note_missing_producer(self, grok_data, *, pending_key: str = "", api=None,
+                               card: dict | None = None) -> None:
+        """Remember that this open card is showing the producer hint."""
+        missing = not str((grok_data or {}).get("producer") or "").strip()
+        if card is not None:
+            card["missing_producer"] = missing
+            if missing:
+                card["producer_hint_at"] = time.time()
+            else:
+                card["await_producer"] = False
+        if api is not None and pending_key:
+            fields = {"missing_producer": missing}
+            if missing:
+                fields["producer_hint_at"] = time.time()
+            else:
+                fields["await_producer"] = False
+            self._update_pending(api, pending_key, **fields)
+
+    def _clear_producer_wait(self, chat_id: str, api=None, barcode: str = "") -> None:
+        """Drop the post-Add wait and the open-card hint for this chat."""
+        pending = getattr(self, "_await_producer", {}).pop(str(chat_id), None)
+        barcode = barcode or (pending or {}).get("barcode") or ""
+        if api is not None and barcode:
+            self._update_pending(
+                api, barcode, await_producer=False, missing_producer=False,
+            )
+        prefix = f"{chat_id}:"
+        keys = []
+        card_key = (pending or {}).get("card_key") or ""
+        if card_key:
+            keys.append(card_key)
+        store = getattr(self, "_label_cards", None)
+        try:
+            keys.extend(
+                k for k in (store or [])
+                if isinstance(k, str) and k.startswith(prefix)
+            )
+        except StoreError:
+            pass
+        seen: set[str] = set()
+        for key in keys:
+            if not key or key in seen or store is None:
+                continue
+            seen.add(key)
+            card = dict(store.get(key) or {})
+            if not card:
+                continue
+            if barcode and card.get("pending_key") not in ("", barcode, None):
+                continue
+            card["await_producer"] = False
+            card["missing_producer"] = False
+            store[key] = card
+
+    def _producer_pending_open(self, pending: dict) -> bool:
         if not pending:
             return False
-        if time.time() - pending.get("time", 0) > 30 * 60:
-            self._await_producer.pop(chat_id, None)
+        if pending.get("resolved") or pending.get("wine_id") or pending.get("committed"):
             return False
-        if not _plausible_producer(text):
+        if (time.time() - pending.get("time", 0)) >= PENDING_TIMEOUT_SECONDS:
+            return False
+        return True
+
+    def _producer_wait_kind(
+        self, card: dict, pending: dict, mem: dict | None, barcode: str,
+        now: float, *, swipe: bool = False,
+    ) -> str | None:
+        """'after_add' (create the wine) or 'hint' (fill the open card)."""
+        card = card or {}
+        pending = pending or {}
+        if card.get("looking") or card.get("listed") or card.get("drunk") or card.get("undone"):
+            return None
+        if pending.get("looking") or pending.get("wrong"):
+            return None
+        if pending.get("wine_id") or pending.get("committed") or pending.get("resolved"):
+            return None
+        if not barcode:
+            return None
+        grok = pending.get("grok_merged") or card.get("grok_data") or {}
+        if str(grok.get("producer") or "").strip():
+            return None
+        mem_hit = bool(mem and barcode and mem.get("barcode") == barcode)
+        prompted = bool(
+            pending.get("await_producer") or card.get("await_producer") or mem_hit
+        )
+        # Add used to mark the card committed before the wine existed; recover
+        # that in-flight "Who makes this?" prompt across a restart. The pending
+        # row must still be there — Cancel pops it.
+        if (
+            not prompted
+            and card.get("committed")
+            and pending
+            and not pending.get("wine_id")
+        ):
+            prompted = True
+        if prompted:
+            t0 = (
+                pending.get("await_producer_at")
+                or card.get("await_producer_at")
+                or (mem.get("time") if mem else 0)
+                or pending.get("time")
+                or 0
+            )
+            if now - t0 <= PRODUCER_WAIT_TTL:
+                return "after_add"
+            return None
+        if card.get("committed"):
+            return None
+        hinted_at = (
+            card.get("producer_hint_at")
+            or pending.get("producer_hint_at")
+            or pending.get("time")
+            or 0
+        )
+        ttl = PENDING_TIMEOUT_SECONDS if swipe else PRODUCER_HINT_TTL
+        if hinted_at and now - hinted_at > ttl:
+            return None
+        return "hint"
+
+    def _find_producer_cards(self, chat_id: str, api) -> list[dict]:
+        now = time.time()
+        prefix = f"{chat_id}:"
+        mem = getattr(self, "_await_producer", {}).get(chat_id)
+        found: list[dict] = []
+        seen: set[str] = set()
+        store = getattr(self, "_label_cards", None)
+        try:
+            items = list(store.items()) if store is not None else []
+        except StoreError:
+            items = []
+        for key, card in items:
+            if not isinstance(key, str) or not key.startswith(prefix):
+                continue
+            if not isinstance(card, dict):
+                continue
+            barcode = card.get("pending_key") or ""
+            pending = self._get_pending(api, barcode) if barcode else {}
+            kind = self._producer_wait_kind(card, pending, mem, barcode, now)
+            if not kind:
+                continue
+            if not barcode:
+                continue
+            found.append({
+                "kind": kind, "barcode": barcode, "card_key": key,
+                "grok_data": card.get("grok_data") or pending.get("grok_merged") or {},
+            })
+            seen.add(barcode)
+        hid = self._hid(api)
+        with self._lock:
+            rows = list(self.pending_store.items())
+        for key, data in rows:
+            if not isinstance(data, dict):
+                continue
+            barcode = key if str(key).startswith("_") else (data.get("barcode") or key)
+            if barcode in seen:
+                continue
+            if hid is not None and data.get("household_id") not in (None, hid):
+                continue
+            kind = self._producer_wait_kind({}, data, mem, barcode, now)
+            if not kind:
+                continue
+            found.append({
+                "kind": kind, "barcode": barcode,
+                "card_key": (
+                    data.get("card_key") or (mem or {}).get("card_key") or ""
+                ),
+                "grok_data": data.get("grok_merged") or {},
+            })
+        return found
+
+    def _reply_to_scan(self, update):
+        """The message being swipe-replied to, if it is a real Telegram message."""
+        reply = getattr(getattr(update, "message", None), "reply_to_message", None)
+        if reply is None:
+            return None
+        mid = getattr(reply, "message_id", None)
+        if not isinstance(mid, int):
+            return None
+        return reply
+
+    def _producer_reply_target(self, chat_id: str, api, update) -> dict | None:
+        """Pick the open scan card a typed producer should fill, if any."""
+        now = time.time()
+        reply = self._reply_to_scan(update)
+        swipe_key = self._card_key(reply) if reply is not None else ""
+        mem = getattr(self, "_await_producer", {}).get(chat_id)
+        if mem and now - mem.get("time", 0) > PRODUCER_WAIT_TTL:
+            self._await_producer.pop(chat_id, None)
+            mem = None
+
+        if swipe_key:
+            store = getattr(self, "_label_cards", None)
+            card = dict((store.get(swipe_key) if store is not None else None) or {})
+            barcode = card.get("pending_key") or (mem or {}).get("barcode") or ""
+            pending = self._get_pending(api, barcode) if barcode else {}
+            kind = self._producer_wait_kind(
+                card, pending, mem, barcode, now, swipe=True,
+            )
+            if kind:
+                return {
+                    "kind": kind, "barcode": barcode, "card_key": swipe_key,
+                    "grok_data": card.get("grok_data") or pending.get("grok_merged") or {},
+                }
+
+        if mem:
+            barcode = mem.get("barcode") or ""
+            pending = self._get_pending(api, barcode) if barcode else {}
+            if self._producer_pending_open(pending) or pending.get("await_producer"):
+                return {
+                    "kind": "after_add", "barcode": barcode,
+                    "card_key": mem.get("card_key") or "",
+                    "grok_data": pending.get("grok_merged") or {},
+                }
+
+        recovered = self._find_producer_cards(chat_id, api)
+        after = [row for row in recovered if row["kind"] == "after_add"]
+        hints = [row for row in recovered if row["kind"] == "hint"]
+        if len(after) == 1:
+            return after[0]
+        if after:
+            return None
+        if len(hints) == 1:
+            return hints[0]
+        return None
+
+    def _scan_card_status(self, card_key: str, update, context, reply=None):
+        """Message-like object that edits the open scan card in place."""
+        chat_s, _, mid_s = (card_key or "").partition(":")
+        try:
+            chat_id = int(chat_s)
+        except (TypeError, ValueError):
+            chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+        try:
+            message_id = int(mid_s)
+        except (TypeError, ValueError):
+            message_id = getattr(reply, "message_id", None)
+
+        async def edit_text(*args, **kwargs):
+            if reply is not None:
+                edit = getattr(reply, "edit_text", None)
+                if callable(edit):
+                    try:
+                        result = edit(*args, **kwargs)
+                        if asyncio.iscoroutine(result):
+                            return await result
+                        return result
+                    except Exception as e:
+                        logger.info("[producer] swipe-reply card edit failed: %s", e)
+            bot = getattr(context, "bot", None) if context is not None else None
+            if bot is None:
+                bot = getattr(getattr(self, "_app", None), "bot", None)
+            if bot is not None and chat_id is not None and message_id is not None:
+                try:
+                    result = bot.edit_message_text(
+                        *args, chat_id=chat_id, message_id=message_id, **kwargs,
+                    )
+                    if asyncio.iscoroutine(result):
+                        return await result
+                    return result
+                except TypeError:
+                    try:
+                        result = bot.edit_message_text(
+                            args[0] if args else kwargs.get("text"),
+                            chat_id=chat_id, message_id=message_id,
+                            **{k: v for k, v in kwargs.items() if k != "text"},
+                        )
+                        if asyncio.iscoroutine(result):
+                            return await result
+                        return result
+                    except Exception as e:
+                        logger.info("[producer] card edit failed: %s", e)
+                except Exception as e:
+                    logger.info("[producer] card edit failed: %s", e)
+            message = getattr(update, "message", None)
+            reply_fn = getattr(message, "reply_text", None) if message is not None else None
+            if callable(reply_fn):
+                result = reply_fn(*args, **kwargs)
+                if asyncio.iscoroutine(result):
+                    return await result
+                return result
+            return None
+
+        return SimpleNamespace(
+            chat_id=chat_id, message_id=message_id, edit_text=edit_text,
+        )
+
+    async def _maybe_take_producer(self, update, text: str, context=None) -> bool:
+        """Fill a missing producer on an open scan card, or after Add."""
+        chat_id = str(update.effective_chat.id)
+        reply = self._reply_to_scan(update)
+        swipe = reply is not None
+        if not _plausible_producer(text, swipe=swipe):
+            return False
+        if self._misread_for(chat_id):
             return False
         try:
             api = self._get_api(update)
         except Exception:
             return False
+        target = self._producer_reply_target(chat_id, api, update)
+        if not target:
+            return False
         producer = (text or "").strip()
-        barcode = pending.get("barcode") or ""
+        barcode = target.get("barcode") or ""
         entry = self._get_pending(api, barcode) if barcode else {}
-        merged = dict(entry.get("grok_merged") or {})
+        merged = dict(entry.get("grok_merged") or target.get("grok_data") or {})
         merged["producer"] = producer
         if barcode:
-            self._update_pending(api, barcode, grok_merged=merged)
-        self._await_producer.pop(chat_id, None)
-        query = _as_edit_query(update)
-        await self._add_pending_wine(
-            query, api, context, barcode,
-            producer_override=producer, tap_action="grok",
+            self._update_pending(
+                api, barcode, grok_merged=merged,
+                await_producer=False, missing_producer=False,
+            )
+        self._clear_producer_wait(chat_id, api, barcode=barcode)
+        if target.get("kind") == "after_add":
+            query = _as_edit_query(update)
+            await self._add_pending_wine(
+                query, api, context, barcode,
+                producer_override=producer, tap_action="grok",
+            )
+            return True
+        status = self._scan_card_status(
+            target.get("card_key") or "", update, context, reply=reply,
         )
+        photo = entry.get("photo_front") or entry.get("photo_data") or b""
+        if str(barcode).startswith("_"):
+            await self._handle_triage_label(
+                status, merged, photo_data=photo, update=update, reuse_key=barcode,
+            )
+        else:
+            await self._show_barcode_label_confirm(status, merged, barcode, api)
         return True
 
     async def _analyse_photo_bytes(self, photo_data: bytes, update) -> dict | None:
@@ -9757,6 +10101,7 @@ class TelegramBotHandler:
                     entry["photo_data"] = photo_data
                     entry["photo_front"] = photo_data
                 self.pending_store[temp_key] = entry
+        self._note_missing_producer(grok_data, pending_key=temp_key, api=api)
 
         suffix = ""
         keyboard = []
@@ -9873,7 +10218,10 @@ class TelegramBotHandler:
             "pending_key": temp_key,
             "wine": _taste_wine(grok_data),
         })
+        self._note_missing_producer(grok_data, pending_key=temp_key, api=api, card=prev)
+        prev["card_key"] = key
         self._label_cards[key] = prev
+        self._update_pending(api, temp_key, card_key=key)
 
         if wants_refs and not reuse_key:
             self._kick_label_refs(
@@ -9951,7 +10299,7 @@ class TelegramBotHandler:
         )
         self._save_scan_card(
             status_msg, grok_data, suffix=suffix, pending_key=barcode,
-            pending_lookup=bool(wants_refs),
+            pending_lookup=bool(wants_refs), api=api,
         )
         if wants_refs:
             self._kick_label_refs(
@@ -9960,7 +10308,7 @@ class TelegramBotHandler:
 
     def _save_scan_card(
         self, status_msg, grok_data: dict, *, suffix: str = "", pending_key: str = "",
-        pending_lookup: bool = False,
+        pending_lookup: bool = False, api=None,
     ) -> dict:
         """Keep grok_data / pending_key on the card even when ratings are known."""
         if not status_msg:
@@ -9982,7 +10330,11 @@ class TelegramBotHandler:
         paid = _paid_price(grok_data)
         if paid is not None:
             card["paid"] = paid
+        self._note_missing_producer(grok_data, pending_key=pending_key, api=api, card=card)
+        card["card_key"] = key
         self._label_cards[key] = card
+        if api is not None and pending_key:
+            self._update_pending(api, pending_key, card_key=key)
         return card
 
     def _kick_label_refs(self, status_msg, grok_data: dict, api, suffix: str, markup,
@@ -9991,7 +10343,7 @@ class TelegramBotHandler:
         key = self._card_key(status_msg)
         self._save_scan_card(
             status_msg, grok_data, suffix=suffix, pending_key=pending_key,
-            pending_lookup=True,
+            pending_lookup=True, api=api,
         )
         try:
             asyncio.create_task(
@@ -10111,7 +10463,9 @@ class TelegramBotHandler:
                     status_msg, api, grok_data, entry,
                 )
             return
-        self._label_cards.pop(key, None)
+        # Keep the open card. A typed producer, Just looking, or a restart
+        # still needs pending_key / grok_data after the ratings land.
+        self._label_cards[key] = entry
         text = LABEL_HEADER + _grok_summary(grok_data) + entry["suffix"]
         if entry.get("listed"):
             from integrations.telegram_lists import listed_note
