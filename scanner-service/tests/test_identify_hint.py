@@ -85,3 +85,41 @@ def test_identify_falls_back_to_completions_without_the_search_tool(post):
 def test_identify_returns_none_when_both_calls_fail(post):
     post.side_effect = requests.Timeout("slow")
     assert GrokVisionAPI("k").identify_wine_from_hint("x") is None
+
+
+def _correction():
+    return {
+        "kind": "fields",
+        "name": None,
+        "producer": None,
+        "vintage": 2021,
+        "grape_variety": None,
+        "description": None,
+    }
+
+
+@patch("integrations.grok_vision.requests.post")
+def test_parse_correction_uses_responses_web_search(post):
+    text = "```json\n" + json.dumps(_correction()) + "\n```"
+    post.return_value = _responses(text)
+    current = {"name": "Jar From Dirt", "producer": "Stettyn", "vintage": 2023}
+    data = GrokVisionAPI("k").parse_wine_correction("vintage is 2021", current)
+    url = post.call_args.args[0]
+    payload = post.call_args.kwargs["json"]
+    assert url.endswith("/responses")
+    assert payload["tools"] == [{"type": "web_search"}]
+    assert "English or Afrikaans" in payload["input"][0]["content"]
+    assert data["kind"] == "fields"
+    assert data["vintage"] == 2021
+
+
+@patch("integrations.grok_vision.requests.post")
+def test_parse_correction_falls_back_to_completions(post):
+    post.side_effect = [
+        _responses("no", status=422),
+        _completions({**_correction(), "kind": "identity", "name": "JAR FROM DIRT"}),
+    ]
+    data = GrokVisionAPI("k").parse_wine_correction("Jar From Dirt Syrah 2023")
+    assert post.call_args_list[1].args[0].endswith("/chat/completions")
+    assert data["kind"] == "identity"
+    assert data["name"] == "Jar From Dirt"

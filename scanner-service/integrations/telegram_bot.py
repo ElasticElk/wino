@@ -961,7 +961,8 @@ def _paid_price(data: dict | None, scene: str | None = None) -> float | None:
 def _clean_wine_data(grok_data: dict) -> dict:
     """Strip non-wine fields and enforce API field limits."""
     clean = {k: v for k, v in grok_data.items()
-             if k not in ("type", "barcode", "reference_lookup") and v is not None}
+             if k not in ("type", "barcode", "reference_lookup", "_fix_generation")
+             and v is not None}
     # Remove empty strings — avoids serializer blank validation errors
     clean = {k: v for k, v in clean.items() if v != ""}
     if "description" in clean and len(clean["description"]) > 450:
@@ -3024,6 +3025,7 @@ class TelegramBotHandler:
         self._triage_callback = None
         self._winelist_callback = None
         self._identify_callback = None
+        self._correct_callback = None
         self._label_analyse = None
         self._local_barcode_reader = None
         self._browse_sessions: dict[str, BrowseSession] = {}
@@ -3110,6 +3112,13 @@ class TelegramBotHandler:
         Called with (hint, wrong_name, currency, country)."""
         self._identify_callback = callback
 
+    def set_correct_callback(self, callback: Callable):
+        """Parse a typed Fix details line against the current wine.
+
+        Called with (hint, current_dict, currency, country).
+        """
+        self._correct_callback = callback
+
     def set_label_analyse_callback(self, callback: Callable):
         """Re-read a photo that only yielded a classification word."""
         self._label_analyse = callback
@@ -3156,6 +3165,14 @@ class TelegramBotHandler:
             from integrations.telegram_lists import ListFlow
             flow = ListFlow(self)
             self._lists = flow
+        return flow
+
+    def _fix_flow(self):
+        flow = getattr(self, "_fixes", None)
+        if flow is None:
+            from integrations.telegram_fix import FixFlow
+            flow = FixFlow(self)
+            self._fixes = flow
         return flow
 
     def _club_flow(self):
@@ -3262,7 +3279,7 @@ class TelegramBotHandler:
             if prompted or country:
                 self._country_asked.add(str(chat_id))
 
-    async def _enrich_references_async(self, wine_id: int, chat_id: str, api, wine_name: str = ""):
+    async def _enrich_references_async(self, wine_id: int, chat_id: str, api, wine_name: str = "", force: bool = False):
         """Background task: run live-search refresh on a freshly-created wine.
 
         Fires after wine creation so the user gets immediate feedback on "Wine added"
@@ -3271,7 +3288,7 @@ class TelegramBotHandler:
         loop = asyncio.get_running_loop()
         try:
             result = await loop.run_in_executor(
-                None, functools.partial(api.refresh_references, wine_id),
+                None, functools.partial(api.refresh_references, wine_id, force=force),
             )
         except Exception as e:
             logger.warning(f"[enrich] refresh_references failed for wine #{wine_id}: {e}")
@@ -3311,12 +3328,14 @@ class TelegramBotHandler:
         except Exception as e:
             logger.warning(f"[enrich] failed to send refs message: {e}")
 
-    def _kick_enrich(self, wine_id: int, chat_id, api, wine_name: str = ""):
+    def _kick_enrich(self, wine_id: int, chat_id, api, wine_name: str = "", force: bool = False):
         """Fire-and-forget wrapper to schedule _enrich_references_async."""
         try:
             self._enriching_wine_ids.add(wine_id)
             asyncio.create_task(
-                self._enrich_references_async(wine_id, str(chat_id), api, wine_name),
+                self._enrich_references_async(
+                    wine_id, str(chat_id), api, wine_name, force=force,
+                ),
             )
         except Exception as e:
             logger.warning(f"[enrich] could not schedule enrichment: {e}")
@@ -3560,6 +3579,7 @@ class TelegramBotHandler:
             flow.clear(chat_id)
             naming = True
         await self._nav().drop_pending(chat_id, bot)
+        self._fix_flow().abandon(chat_id)
         club = self._club_flow()
         club.drop_comment_prompt(chat_id)
         club_state = club.state_for(chat_id)
@@ -3913,6 +3933,12 @@ class TelegramBotHandler:
             # Drink/remove-one-of-my-X must beat country/region browse and the
             # wine-detail lookup — those used to list every Italian wine or open
             # a card for "I drank one of my barolos" / "Remove one of my barolos".
+            if await self._fix_flow().on_text(update, text):
+                handled_by = "fix_details"
+                self._text_meta["intent"] = "correct"
+                self._text_meta["outcome"] = "answered"
+                return
+
             if await self._maybe_typed_stock(update, context, text):
                 handled_by = "typed_stock"
                 self._text_meta["intent"] = self._text_meta.get("intent") or "drink_remove"
@@ -4895,7 +4921,7 @@ class TelegramBotHandler:
             ],
             [
                 InlineKeyboardButton("\U0001F504 Refresh refs", callback_data=_cb("rr", wine_id=wine_id)),
-                InlineKeyboardButton("\u270f\ufe0f Update from label", callback_data=_cb("ed", wine_id=wine_id)),
+                InlineKeyboardButton("\u270f\ufe0f Fix details", callback_data=_cb("ed", wine_id=wine_id)),
             ],
             [
                 InlineKeyboardButton(ADD_PHOTO_INFO, callback_data=_cb("ai", wine_id=wine_id)),
@@ -4994,7 +5020,7 @@ class TelegramBotHandler:
             for key, data in self.pending_store.items():
                 if not isinstance(data, dict) or data.get("resolved"):
                     continue
-                if key.startswith("_edit_"):
+                if key.startswith("_edit_") or key.startswith("_fix_"):
                     continue
                 if (data.get("committed") or data.get("wine_id")) and not include_committed:
                     continue
@@ -5789,6 +5815,9 @@ class TelegramBotHandler:
             return
 
         if await self._list_flow().on_callback(update, context):
+            return
+
+        if await self._fix_flow().on_callback(update, context):
             return
 
         if await self._club_flow().on_callback(update, context):
@@ -7837,8 +7866,10 @@ class TelegramBotHandler:
             except Exception:
                 pass
 
-        # --- Fridge: edit wine details / add photo after create ---
-        elif action in ("ed", "ai"):
+        # --- Fridge: Fix details (typed or photo) / add photo after create ---
+        elif action == "ed":
+            await self._fix_flow().start_saved(query, api, data["wine_id"])
+        elif action == "ai":
             await self._start_edit_photo_flow(query, api, data["wine_id"])
 
         # --- Confirm wine update from Grok ---
@@ -8187,6 +8218,9 @@ class TelegramBotHandler:
         if edit_wine_id is not None:
             logger.info(f"[PHOTO] Mode 1: edit wine #{edit_wine_id}")
             await self._handle_edit_photo(update, context, edit_wine_id, photo_data)
+            return
+
+        if await self._fix_flow().on_photo(update, photo_data):
             return
 
         waiting = getattr(self, "_await_side_photo", {}).get(str(update.effective_chat.id))
@@ -9168,7 +9202,9 @@ class TelegramBotHandler:
                 status, merged, photo_data=photo, update=update, reuse_key=barcode,
             )
         else:
-            await self._show_barcode_label_confirm(status, merged, barcode, api)
+            await self._show_barcode_label_confirm(
+                status, merged, barcode, api, kick_refs=False,
+            )
         return True
 
     async def _analyse_photo_bytes(self, photo_data: bytes, update) -> dict | None:
@@ -9325,7 +9361,9 @@ class TelegramBotHandler:
                 update=update, reuse_key=pending_key,
             )
         else:
-            await self._show_barcode_label_confirm(status_msg, merged, pending_key, api)
+            await self._show_barcode_label_confirm(
+                status_msg, merged, pending_key, api, kick_refs=False,
+            )
 
     async def _attach_side_to_wine(
         self, status_msg, api, pending_key, wine_id, merged, back_bytes,
@@ -10050,7 +10088,7 @@ class TelegramBotHandler:
                 merged[key] = value
         return merged
 
-    async def _handle_triage_label(self, status_msg, grok_data: dict, photo_data: bytes = b"", update=None, barcode: str = "", reuse_key: str = "", api=None, kick_refs: bool = True):
+    async def _handle_triage_label(self, status_msg, grok_data: dict, photo_data: bytes = b"", update=None, barcode: str = "", reuse_key: str = "", api=None, kick_refs: bool = True, force_refs: bool = False):
         """Handle a photo that Grok identified as a wine label.
         Grok already did the full analysis in the triage call.
         Checks for existing wines before creating a new one."""
@@ -10198,12 +10236,15 @@ class TelegramBotHandler:
             suffix += PRODUCER_HINT
             extra = _guess_producer_row(temp_key, grok_data.get("name") or "")
             keyboard = keyboard[:1] + extra + keyboard[1:] if keyboard else extra
+        from integrations.telegram_fix import insert_fix_details
         from integrations.telegram_lists import insert_to_drink, to_drink_button
         td_wine_id = None
         if hits:
             td_wine_id = existing["id"] if existing else (
                 hits[0]["id"] if len(hits) == 1 else None
             )
+        else:
+            keyboard = insert_fix_details(keyboard, barcode=temp_key)
         keyboard = insert_to_drink(
             keyboard,
             to_drink_button(
@@ -10245,7 +10286,7 @@ class TelegramBotHandler:
         self._label_cards[key] = prev
         self._update_pending(api, temp_key, card_key=key)
 
-        if wants_refs and kick_refs and not reuse_key:
+        if wants_refs and kick_refs and (not reuse_key or force_refs):
             self._kick_label_refs(
                 status_msg, grok_data, api, suffix, markup, pending_key=temp_key,
             )
@@ -10255,7 +10296,8 @@ class TelegramBotHandler:
 
     async def _show_barcode_label_confirm(self, status_msg, grok_data: dict,
                                           barcode: str, api, *,
-                                          kick_refs: bool = True) -> None:
+                                          kick_refs: bool = True,
+                                          force_refs: bool = False) -> None:
         """Confirm card for a gun/unknown barcode + label photo.
 
         Same live ratings lookup as a shop photo — the vision call almost
@@ -10303,7 +10345,10 @@ class TelegramBotHandler:
             suffix += PRODUCER_HINT
             extra = _guess_producer_row(barcode, grok_data.get("name") or "")
             keyboard = keyboard[:1] + extra + keyboard[1:] if keyboard else extra
+        from integrations.telegram_fix import insert_fix_details
         from integrations.telegram_lists import insert_to_drink, to_drink_button
+        if not hits:
+            keyboard = insert_fix_details(keyboard, barcode=barcode)
         td_wine_id = hits[0]["id"] if len(hits) == 1 else None
         keyboard = insert_to_drink(
             keyboard,
@@ -10322,9 +10367,9 @@ class TelegramBotHandler:
         )
         self._save_scan_card(
             status_msg, grok_data, suffix=suffix, pending_key=barcode,
-            pending_lookup=bool(wants_refs and kick_refs), api=api,
+            pending_lookup=bool(wants_refs and (kick_refs or force_refs)), api=api,
         )
-        if wants_refs and kick_refs:
+        if wants_refs and (kick_refs or force_refs):
             self._kick_label_refs(
                 status_msg, grok_data, api, suffix, markup, pending_key=barcode,
             )
@@ -10368,9 +10413,12 @@ class TelegramBotHandler:
             status_msg, grok_data, suffix=suffix, pending_key=pending_key,
             pending_lookup=True, api=api,
         )
+        payload = dict(grok_data)
+        pending = self._get_pending(api, pending_key) if pending_key else {}
+        payload["_fix_generation"] = int((pending or {}).get("fix_generation") or 0)
         try:
             asyncio.create_task(
-                self._enrich_label_card_async(status_msg, grok_data, api, markup),
+                self._enrich_label_card_async(status_msg, payload, api, markup),
             )
         except Exception as e:
             logger.warning(f"[label-refs] could not schedule lookup: {e}")
@@ -10439,13 +10487,42 @@ class TelegramBotHandler:
         })
         stored = entry.get("pending_key")
         pending_row = self._get_pending(api, stored) if stored else {}
+        started_gen = int((grok_data or {}).get("_fix_generation") or 0)
+        current_gen = int((pending_row or {}).get("fix_generation") or 0)
+        started_name = str((grok_data or {}).get("name") or "").strip()
+        current_name = str(
+            ((pending_row or {}).get("grok_merged") or {}).get("name") or ""
+        ).strip()
+        stale = current_gen != started_gen or (
+            started_name and current_name and current_name != started_name
+        )
+        if pending_row.get("fix_prompt_open"):
+            if stored and not stale:
+                from integrations.telegram_fix import snapshot_deferred_refs
+
+                refs = snapshot_deferred_refs(grok_data, started_gen)
+                if len(refs) > 1:
+                    self._update_pending(api, stored, deferred_refs=refs)
+            logger.info("[label-refs] skip while Fix details prompt is open")
+            return
+        if stale:
+            logger.info(
+                "[label-refs] skip stale lookup gen=%s now=%s name=%r vs %r",
+                started_gen, current_gen, started_name, current_name,
+            )
+            return
         self._keep_typed_producer(grok_data, entry, pending_row)
         entry["pending_lookup"] = False
         entry["grok_data"] = grok_data
         if stored:
-            merged = dict(
-                (self._get_pending(api, stored) or {}).get("grok_merged") or {},
-            )
+            latest = self._get_pending(api, stored) or {}
+            if int(latest.get("fix_generation") or 0) != started_gen:
+                logger.info(
+                    "[label-refs] skip stale write gen=%s now=%s",
+                    started_gen, latest.get("fix_generation"),
+                )
+                return
+            merged = dict(latest.get("grok_merged") or {})
             if (
                 str(grok_data.get("producer") or "").strip()
                 and not str(merged.get("producer") or "").strip()
@@ -10655,6 +10732,10 @@ class TelegramBotHandler:
     async def _handle_edit_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE,
                                   wine_id: int, photo_data: bytes):
         """Process a label photo to update an existing wine's details."""
+        try:
+            self._fix_flow().clear_session(update.effective_chat.id)
+        except Exception:
+            pass
         api = self._get_api(update)
         status_msg = await update.message.reply_text(
             f"📸 Analysing label to update wine #{wine_id}...",

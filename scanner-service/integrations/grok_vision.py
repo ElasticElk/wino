@@ -486,6 +486,72 @@ Prices in {target_currency}{location}. list_price must be null.
 Return ONLY the JSON object."""
 
 
+def _current_wine_lines(current: dict | None) -> str:
+    current = current or {}
+    bits = []
+    for key, label in (
+        ("name", "name"),
+        ("producer", "producer"),
+        ("vintage", "vintage"),
+        ("country", "country"),
+        ("region", "region"),
+        ("appellation", "appellation"),
+        ("grape_variety", "grape"),
+        ("grape", "grape"),
+        ("wine_type", "type"),
+        ("category", "style"),
+        ("vineyard", "vineyard"),
+        ("description", "tasting notes"),
+    ):
+        value = current.get(key)
+        if value not in (None, "", []):
+            bits.append(f"{label}: {value}")
+    return "\n".join(bits) if bits else "(none)"
+
+
+def build_correction_prompt(hint: str, current: dict | None = None,
+                            target_currency: str = "USD",
+                            target_country: str = "") -> str:
+    """Parse a typed Fix details line against the wine we currently have."""
+    location = _location_phrase(target_country)
+    return f"""The user is correcting a wine record. The message may be English or Afrikaans.
+
+Current details:
+{_current_wine_lines(current)}
+
+User correction: {hint}
+
+Decide:
+- kind "identity" if they named a different wine (wrong bottle / wrong cuvée /
+  producer+name, e.g. "Stettyn Jar From Dirt Syrah 2023"). Then fill a FULL
+  record: name, producer, vintage, grape_variety, wine_type, category, country,
+  region, appellation, vineyard, description (2-3 sentence tasting notes),
+  food_pairings, attributes. Prefer live web search. Do not copy tasting notes
+  from the current (wrong) wine.
+- kind "fields" if they only fixed one or two facts (vintage, region, grape,
+  producer spelling, …). Fill ONLY the changed fields; leave the rest null.
+
+Never change barcode, photos, stock, personal rating, or paid price.
+Do not invent critic_score, vivino_rating, or market_price (leave them null).
+
+Return ONLY JSON:
+{{"kind": "identity" or "fields",
+  "name": "Wine name or null", "producer": "Winery or null",
+  "vintage": 2022 or null,
+  "wine_type": "RE/WH/RO/SP/DE/FO/OR or null",
+  "category": "DR/SD/MS/SW or null",
+  "country": "Two-letter ISO or null", "region": "Region or null",
+  "appellation": "Appellation or null", "grape_variety": "Grape or null",
+  "vineyard": "Estate or null",
+  "description": "Tasting notes or null",
+  "food_pairings": ["Food"] or null, "attributes": ["Attr"] or null,
+  "abv": 13.5 or null, "drink_by": null}}
+
+Wine types: RE=Red WH=White RO=Rose SP=Sparkling DE=Dessert FO=Fortified OR=Orange.
+Prices in {target_currency}{location} are not needed here.
+Return ONLY the JSON object."""
+
+
 CURRENCY_SYMBOL_CODES = {"\u00a3": "GBP", "$": "USD", "\u20ac": "EUR", "R": "ZAR",
                          "A$": "AUD", "HK$": "HKD"}
 CURRENCY_WORD_CODES = {"EURO": "EUR", "EUROS": "EUR", "POUND": "GBP",
@@ -778,6 +844,69 @@ class GrokVisionAPI:
             return None
         except (json.JSONDecodeError, KeyError, IndexError, ValueError, TypeError) as e:
             logger.error(f"Failed to parse Grok identify-from-hint response: {e}")
+            return None
+
+    def parse_wine_correction(self, hint: str, current: dict | None = None,
+                              target_currency: str = "USD",
+                              target_country: str = "") -> dict | None:
+        """Parse a typed Fix details correction against the current wine."""
+        prompt = build_correction_prompt(
+            hint, current, target_currency, target_country,
+        )
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": GROK_MODEL,
+            "input": [{"role": "user", "content": prompt}],
+            "tools": [{"type": "web_search"}],
+            "max_output_tokens": 1024,
+            "temperature": 0,
+        }
+        try:
+            resp = requests.post(
+                f"{self.base_url}/responses",
+                headers=headers,
+                json=payload,
+                timeout=90,
+            )
+            resp.raise_for_status()
+            data = polish_extracted_fields(_trailing_json(_responses_text(resp.json())))
+            if isinstance(data, dict) and data.get("kind") not in ("identity", "fields"):
+                data["kind"] = "identity" if data.get("name") else "fields"
+            logger.info(
+                "Grok parsed wine correction kind=%s name=%s",
+                (data or {}).get("kind"), (data or {}).get("name", "?"),
+            )
+            return data
+        except requests.RequestException as e:
+            logger.error(f"Grok parse-correction failed: {e}")
+            try:
+                resp = requests.post(
+                    f"{self.base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": GROK_MODEL,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": 1024,
+                        "temperature": 0.0,
+                    },
+                    timeout=90,
+                )
+                resp.raise_for_status()
+                content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+                if content.startswith("```"):
+                    content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+                data = polish_extracted_fields(json.loads(content))
+                if isinstance(data, dict) and data.get("kind") not in ("identity", "fields"):
+                    data["kind"] = "identity" if data.get("name") else "fields"
+                return data
+            except Exception as retry_err:
+                logger.error(f"Grok parse-correction retry failed: {retry_err}")
+            return None
+        except (json.JSONDecodeError, KeyError, IndexError, ValueError, TypeError) as e:
+            logger.error(f"Failed to parse Grok wine-correction response: {e}")
             return None
 
     def fetch_references(

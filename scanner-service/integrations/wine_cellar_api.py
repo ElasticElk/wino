@@ -228,7 +228,7 @@ class WineCellarAPI:
         return resp.json()
 
     def refresh_references(self, wine_id: int, wait_seconds: int = 240,
-                           poll_seconds: int = 5) -> dict:
+                           poll_seconds: int = 5, force: bool = False) -> dict:
         """Re-ask Grok for critic_score / vivino_rating / market_price.
 
         The server enqueues the lookup and returns 202 immediately — a live web
@@ -240,8 +240,12 @@ class WineCellarAPI:
         returns updated=False with a message; the task keeps running and the
         values will simply be there next time the card is opened.
         """
+        post_kw = {"timeout": 15}
+        if force:
+            post_kw["json"] = {"force": True}
         resp = self.session.post(
-            f"{self.base_url}/api/wines/{wine_id}/refresh-references/", timeout=15,
+            f"{self.base_url}/api/wines/{wine_id}/refresh-references/",
+            **post_kw,
         )
         resp.raise_for_status()
         queued = resp.json()
