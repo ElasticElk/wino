@@ -578,6 +578,31 @@ MESSAGES: dict[str, dict[str, str]] = {
         "chat.write.updated": "✏️ Updated <b>{name}</b>: {bits}.",
         "chat.write.updated_card": "✏️ Updated <b>{name}</b>: {bits}. Add will use this.",
         "chat.write.not_found": "I couldn't find '{name}' in your cellar.",
+        "fix.prompt.saved": (
+            "✏️ <b>Fix details: {name}</b>\n\n"
+            "Type what's wrong or what the wine actually is — e.g. "
+            "<i>Stettyn Jar From Dirt Syrah 2023</i> or <i>vintage is 2021</i>. "
+            "No need to reply to this message.\n\n"
+            "Or send a label photo.\n\n"
+            "Wine ID: <code>edit:{wine_id}</code>"
+        ),
+        "fix.prompt.scan": (
+            "✏️ <b>Fix details</b>\n\n"
+            "I had this as <b>{name}</b>. Type what's wrong or what the wine actually is "
+            "— e.g. the real name and vintage, or <i>vintage is 2021</i>.\n\n"
+            "Or send a closer label photo."
+        ),
+        "fix.preview": "✏️ <b>Updated details</b>\n\n{summary}\n\nSave these changes?",
+        "fix.saved": "✅ Saved <b>{name}</b>.",
+        "fix.expired": "That edit timed out — tap Fix details again.",
+        "fix.parse_fail": (
+            "I couldn't place that. Try the producer + name + vintage, or send a label photo."
+        ),
+        "fix.no_change": "Nothing to change there.",
+        "fix.too_short": "Give me a bit more — what's wrong, or what the wine actually is.",
+        "fix.looking": "Looking that up\u2026",
+        "fix.save_failed": "Couldn't save that just now. Nothing was changed — tap Save again.",
+        "fix.already": "Already done.",
         "chat.checkout.fail": "Couldn't take that out just now, and nothing changed. Tap it again in a moment.",
         "chat.checkout.gone": "That bottle's already out of stock.",
         "chat.checkout.taken": "📤 <b>Taken out:</b> {name}",
@@ -1219,6 +1244,31 @@ MESSAGES: dict[str, dict[str, str]] = {
         "chat.write.updated": "✏️ Het <b>{name}</b> bygewerk: {bits}.",
         "chat.write.updated_card": "✏️ Het <b>{name}</b> bygewerk: {bits}. Add sal dit gebruik.",
         "chat.write.not_found": "Ek kon '{name}' nie in jou kelder kry nie.",
+        "fix.prompt.saved": (
+            "✏️ <b>Maak besonderhede reg: {name}</b>\n\n"
+            "Tik wat verkeerd is of wat die wyn eintlik is — bv. "
+            "<i>Stettyn Jar From Dirt Syrah 2023</i> of <i>die oesjaar is 2021</i>. "
+            "Jy hoef nie hierdie boodskap te reply nie.\n\n"
+            "Of stuur 'n etiketfoto.\n\n"
+            "Wine ID: <code>edit:{wine_id}</code>"
+        ),
+        "fix.prompt.scan": (
+            "✏️ <b>Maak besonderhede reg</b>\n\n"
+            "Ek het dit as <b>{name}</b> gehad. Tik wat verkeerd is of wat die wyn eintlik is "
+            "— bv. die regte naam en oesjaar, of <i>die oesjaar is 2021</i>.\n\n"
+            "Of stuur 'n nader etiketfoto."
+        ),
+        "fix.preview": "✏️ <b>Opgedateerde besonderhede</b>\n\n{summary}\n\nStoor hierdie veranderinge?",
+        "fix.saved": "✅ Het <b>{name}</b> gestoor.",
+        "fix.expired": "Daai wysiging het uitgeloop — tik Fix details weer.",
+        "fix.parse_fail": (
+            "Ek kon dit nie plaas nie. Probeer die produsent + naam + oesjaar, of stuur 'n etiketfoto."
+        ),
+        "fix.no_change": "Niks om daar te verander nie.",
+        "fix.too_short": "Gee my 'n bietjie meer — wat is verkeerd, of wat is die wyn eintlik?",
+        "fix.looking": "Soek dit op\u2026",
+        "fix.save_failed": "Kon dit nie nou stoor nie. Niks is verander nie — tik Save weer.",
+        "fix.already": "Already done.",
         "chat.checkout.fail": "Kon dit nie nou uithaal nie, en niks het verander nie. Tik dit oor 'n oomblik weer.",
         "chat.checkout.gone": "Daai bottel is al uit voorraad.",
         "chat.checkout.taken": "📤 <b>Uitgehaal:</b> {name}",

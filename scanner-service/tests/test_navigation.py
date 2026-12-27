@@ -612,6 +612,7 @@ def test_is_confirm():
     assert is_confirm("a:rd,w:1")
     assert is_confirm("a:rj,w:1")
     assert is_confirm("a:dy,w:9")
+    assert is_confirm("a:fxs,w:12")
     assert not is_confirm(club_cb("h", 3))
     assert not is_confirm("a:det,w:1")
     assert not is_confirm(menu_cb("home"))

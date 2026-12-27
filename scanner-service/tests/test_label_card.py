@@ -2487,6 +2487,9 @@ def test_detail_card_has_add_photo_info_and_web_url():
     assert '<a href="https://cellar.test/wine/109">' in text
     labels = [b.text for row in kb.inline_keyboard for b in row]
     assert ADD_PHOTO_INFO in labels
+    assert any(t == "\u270f\ufe0f Fix details" for t in labels)
+    fix = next(b for row in kb.inline_keyboard for b in row if "Fix details" in b.text)
+    assert fix.callback_data.startswith("a:ed,")
     assert any("Drank one" in t for t in labels)
     assert any("Just remove" in t for t in labels)
     assert not any("-1" in t for t in labels)

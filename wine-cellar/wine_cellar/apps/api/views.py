@@ -905,6 +905,51 @@ class WineDetailView(ScannerAPIView):
         return Response(data)
 
 
+def _apply_reference_patch(wine, data, sent=None):
+    """Persist critic / Vivino / market fields from an explicit PATCH.
+
+    Create still gates Grok guesses through ``validate_reference_field``. A
+    PATCH is a deliberate write (bot Fix details, a refresh apply), so a
+    value sent without reasoning is stored. When confidence/reasoning are
+    present they still have to pass the same gate as create.
+    """
+    from django.utils import timezone
+
+    from wine_cellar.apps.wine.grok_references import validate_reference_field
+
+    sent = set(sent) if sent is not None else None
+    changed = False
+    for value_field, conf_field, reason_field in (
+        ("critic_score", "critic_score_confidence", "critic_score_reasoning"),
+        ("vivino_rating", "vivino_rating_confidence", "vivino_rating_reasoning"),
+        ("market_price", "market_price_confidence", "market_price_reasoning"),
+    ):
+        if sent is not None and value_field not in sent:
+            continue
+        if value_field not in data:
+            continue
+        value = data.get(value_field)
+        conf = data.get(conf_field)
+        reason = data.get(reason_field)
+        if conf or reason:
+            if not validate_reference_field(value, conf, reason):
+                continue
+        setattr(wine, value_field, value)
+        changed = True
+    if (sent is None or "market_price_currency" in sent) and (
+        "market_price_currency" in data
+    ):
+        wine.market_price_currency = data.get("market_price_currency") or None
+        changed = True
+    if (sent is None or "reference_confidence" in sent) and (
+        "reference_confidence" in data
+    ):
+        wine.reference_confidence = data.get("reference_confidence") or None
+        changed = True
+    if changed:
+        wine.reference_updated = timezone.now()
+
+
 class WineUpdateView(ScannerAPIView):
     """Update fields on an existing wine."""
 
@@ -924,6 +969,13 @@ class WineUpdateView(ScannerAPIView):
         )
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        # WineCreateSerializer is shared with POST, so omitted PATCH fields still
+        # pick up create defaults (wine_type=RE, country=CH, producer="", …).
+        # Only apply keys the caller actually sent.
+        sent = set(getattr(request.data, "keys", lambda: ())())
+
+        def _sent(field):
+            return field in sent
 
         # Update simple fields
         for field in (
@@ -936,25 +988,26 @@ class WineUpdateView(ScannerAPIView):
             "price",
             "barcode",
         ):
-            if field in data:
+            if _sent(field) and field in data:
                 setattr(wine, field, data[field])
 
         # Each field stands alone now. Previously both were packed into
         # `comment`, so a payload with a producer and no description wiped the
         # tasting notes — which is exactly what "Update from label" sends when
         # Grok reads a producer off the label but writes no notes.
-        if "producer" in data:
-            wine.producer = data["producer"]
-        if "description" in data:
-            wine.comment = (data["description"] or "")[:500]
+        if _sent("producer"):
+            wine.producer = data.get("producer") or ""
+        if _sent("description"):
+            wine.comment = (data.get("description") or "")[:500]
 
-        rating = data.get("rating")
-        if rating is not None:
-            wine.rating = rating
+        if _sent("rating"):
+            wine.rating = data.get("rating")
 
         # drink_by
-        if "drink_by" in data:
-            wine.drink_by = data["drink_by"]
+        if _sent("drink_by"):
+            wine.drink_by = data.get("drink_by")
+
+        _apply_reference_patch(wine, data, sent=sent)
 
         # Size
         size_litres = data.get("size")
@@ -968,7 +1021,7 @@ class WineUpdateView(ScannerAPIView):
         wine.save()
 
         # Update grape if provided
-        grape_name = data.get("grape_variety", "")
+        grape_name = data.get("grape_variety", "") if _sent("grape_variety") else ""
         if grape_name:
             from wine_cellar.apps.wine.models import Grape
             grape, _ = Grape.objects.get_or_create(name=grape_name, user=request.user)
@@ -976,7 +1029,7 @@ class WineUpdateView(ScannerAPIView):
             wine.grapes.add(grape)
 
         # Update region if provided
-        region_name = data.get("region", "")
+        region_name = data.get("region", "") if _sent("region") else ""
         if region_name:
             from wine_cellar.apps.wine.models import Region
             region, _ = Region.objects.get_or_create(
@@ -986,7 +1039,7 @@ class WineUpdateView(ScannerAPIView):
             wine.save()
 
         # Update appellation if provided
-        appellation_name = data.get("appellation", "")
+        appellation_name = data.get("appellation", "") if _sent("appellation") else ""
         if appellation_name:
             from wine_cellar.apps.wine.models import Appellation
             appellation, _ = Appellation.objects.get_or_create(
@@ -996,7 +1049,7 @@ class WineUpdateView(ScannerAPIView):
             wine.save()
 
         # Update vineyard if provided
-        vineyard_name = data.get("vineyard", "")
+        vineyard_name = data.get("vineyard", "") if _sent("vineyard") else ""
         if vineyard_name:
             from wine_cellar.apps.wine.models import Vineyard
             vy, _ = Vineyard.objects.get_or_create(
@@ -1007,7 +1060,9 @@ class WineUpdateView(ScannerAPIView):
             wine.vineyard.add(vy)
 
         # Update food pairings if provided
-        food_pairing_names = data.get("food_pairings", [])
+        food_pairing_names = (
+            data.get("food_pairings", []) if _sent("food_pairings") else []
+        )
         if food_pairing_names:
             from wine_cellar.apps.wine.models import FoodPairing
             wine.food_pairings.clear()
@@ -1018,7 +1073,7 @@ class WineUpdateView(ScannerAPIView):
                 wine.food_pairings.add(fp)
 
         # Update attributes if provided
-        attribute_names = data.get("attributes", [])
+        attribute_names = data.get("attributes", []) if _sent("attributes") else []
         if attribute_names:
             from wine_cellar.apps.wine.models import Attribute
             wine.attributes.clear()

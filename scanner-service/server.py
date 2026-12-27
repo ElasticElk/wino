@@ -612,6 +612,7 @@ async def lifespan(app: FastAPI):
             bot_handler.set_triage_callback(grok.triage_photo)
             bot_handler.set_winelist_callback(grok.analyse_wine_list)
             bot_handler.set_identify_callback(grok.identify_wine_from_hint)
+            bot_handler.set_correct_callback(grok.parse_wine_correction)
             bot_handler.set_label_analyse_callback(grok.analyse_label)
             from integrations.chat_models import ChatModels
             bot_handler.set_chat_models(ChatModels(api_key=grok_key))
