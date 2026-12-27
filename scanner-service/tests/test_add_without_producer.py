@@ -98,15 +98,15 @@ def _photo_update():
     return update, status
 
 
-def _text_update(text, *, reply_to=None):
+def _text_update(text, *, reply_to=None, chat_id=4242):
     msg = AsyncMock()
     msg.text = text
-    msg.chat_id = 4242
+    msg.chat_id = chat_id
     msg.message_id = 11
     msg.reply_to_message = reply_to
     update = MagicMock()
     update.message = msg
-    update.effective_chat.id = 4242
+    update.effective_chat.id = chat_id
     return update
 
 
@@ -712,6 +712,114 @@ async def test_committed_card_does_not_capture_later_search():
     await handler._unknown_text(update, _context())
     assert api.create_wine.call_count == 1
     api.search_wines.assert_called_once_with("Kanonkop")
+
+
+def test_producer_wait_kind_requires_shown_hint():
+    api = MagicMock()
+    api.household_id = 14
+    handler = _handler(api)
+    now = time.time()
+    pending = {
+        "time": now, "household_id": 14, "barcode": "_label_1",
+        "grok_merged": dict(MARC),
+    }
+    card = {"pending_key": "_label_1", "grok_data": dict(MARC)}
+    assert handler._producer_wait_kind(card, pending, None, "_label_1", now) is None
+    pending["missing_producer"] = True
+    pending["producer_hint_at"] = now
+    assert handler._producer_wait_kind(card, pending, None, "_label_1", now) == "hint"
+
+
+@pytest.mark.asyncio
+async def test_typed_producer_does_not_fill_another_chats_card():
+    """Two chats, one household: B's typed name must not land on A's scan card."""
+    api = MagicMock()
+    api.household_id = 14
+    api.search_wines.return_value = []
+    handler = _handler(api)
+    handler.chat_ids = ["4242", "9999"]
+    await _show_card(handler)
+    assert handler.pending_store["_label_1"].get("card_key") == "4242:7"
+    assert not (handler.pending_store["_label_1"].get("grok_merged") or {}).get("producer")
+
+    ctx = _context()
+    update = _text_update("De Nuestra Bodega", chat_id=9999)
+    await handler._unknown_text(update, ctx)
+
+    api.create_wine.assert_not_called()
+    pending = handler.pending_store["_label_1"]
+    assert not (pending.get("grok_merged") or {}).get("producer")
+    card = dict(handler._label_cards["4242:7"] or {})
+    assert not (card.get("grok_data") or {}).get("producer")
+    api.search_wines.assert_called_once_with("De Nuestra Bodega")
+
+
+@pytest.mark.asyncio
+async def test_late_ratings_keep_typed_producer_and_drop_hint():
+    api = MagicMock()
+    api.household_id = 14
+    handler = _handler(api)
+    _, status = await _show_card(handler)
+    original_markup = status.edit_text.call_args.kwargs["reply_markup"]
+
+    ctx = _context()
+    await handler._unknown_text(_text_update("De Nuestra Bodega"), ctx)
+    assert handler.pending_store["_label_1"]["grok_merged"]["producer"] == (
+        "De Nuestra Bodega"
+    )
+
+    grok = dict(MARC)
+    api.lookup_references.return_value = {
+        "updated": True, "critic_score": 91, "vivino_rating": 3.9,
+        "market_price": 12, "market_price_currency": "GBP",
+    }
+    await handler._enrich_label_card_async(status, grok, api, original_markup)
+
+    text = status.edit_text.call_args.args[0]
+    markup = status.edit_text.call_args.kwargs.get("reply_markup")
+    assert "De Nuestra Bodega" in text
+    assert "Who makes this?" not in text
+    assert "91" in text
+    labels = _card_labels(markup)
+    assert ADD_TO_CELLAR in labels
+    assert not any(t.startswith("Producer: G.W.M") for t in labels)
+    card = dict(handler._label_cards["4242:7"] or {})
+    assert (card.get("grok_data") or {}).get("producer") == "De Nuestra Bodega"
+    assert not card.get("missing_producer")
+    assert handler.pending_store["_label_1"]["grok_merged"]["producer"] == (
+        "De Nuestra Bodega"
+    )
+
+
+@pytest.mark.asyncio
+async def test_reply_to_other_bot_message_does_not_overwrite_it():
+    api = MagicMock()
+    api.household_id = 14
+    handler = _handler(api)
+    await _show_card(handler)
+
+    other = MagicMock()
+    other.chat_id = 4242
+    other.message_id = 99
+    other.edit_text = AsyncMock()
+    other.from_user.is_bot = True
+
+    ctx = _context()
+    update = _text_update("De Nuestra Bodega", reply_to=other)
+    await handler._unknown_text(update, ctx)
+
+    other.edit_text.assert_not_called()
+    api.create_wine.assert_not_called()
+    assert handler.pending_store["_label_1"]["grok_merged"]["producer"] == (
+        "De Nuestra Bodega"
+    )
+    text, markup = _edit_text_and_markup(ctx)
+    assert "De Nuestra Bodega" in text
+    assert "Who makes this?" not in text
+    labels = _card_labels(markup)
+    assert ADD_TO_CELLAR in labels
+    ctx.bot.edit_message_text.assert_called()
+    assert ctx.bot.edit_message_text.call_args.kwargs.get("message_id") == 7
 
 
 @pytest.mark.asyncio
