@@ -38,6 +38,28 @@ REF_KEYS = (
     "reference_lookup",
 )
 KEEP_ALWAYS = ("barcode", "rating", "price")
+# PATCH-cleared on an identity swap so the next lookup cannot keep the old bottle.
+CLEAR_REF_KEYS = (
+    "critic_score", "vivino_rating", "market_price",
+    "market_price_currency", "reference_confidence",
+)
+LIST_KEYS = ("food_pairings", "attributes")
+NULL_KEYS = ("vintage", "abv", "drink_by")
+# Coded cellar fields: blank in an identity parse means "unknown", not "wipe".
+KEEP_IF_BLANK = ("wine_type", "category", "country")
+
+
+def identity_value(key: str, value):
+    """Blank identity fields become empty, not 'keep the misread wine'."""
+    if key in LIST_KEYS:
+        if value in (None, "", []):
+            return []
+        return list(value) if not isinstance(value, list) else value
+    if key in NULL_KEYS:
+        return None if value in (None, "") else value
+    if value in (None, []):
+        return ""
+    return value
 
 
 def session_key(chat_id) -> str:
@@ -127,13 +149,13 @@ def apply_correction(current: dict | None, parsed: dict | None) -> tuple[str, di
     out = dict(current)
     if kind == "identity":
         for key in IDENTITY_KEYS:
-            value = parsed.get(key)
-            if value not in (None, "", []):
-                out[key] = value
-        if parsed.get("description") not in (None,):
-            out["description"] = parsed.get("description") or ""
+            if key in KEEP_IF_BLANK and parsed.get(key) in (None, "", []):
+                continue
+            out[key] = identity_value(key, parsed.get(key))
         for key in REF_KEYS:
             out.pop(key, None)
+        for key in CLEAR_REF_KEYS:
+            out[key] = None
     else:
         for key in IDENTITY_KEYS:
             value = parsed.get(key)
@@ -157,24 +179,33 @@ def needs_reference_refresh(kind: str, current: dict | None, merged: dict | None
 
 
 def update_payload(merged: dict, current: dict | None, kind: str) -> dict:
-    """PATCH body: changed cellar fields only. Never barcode, rating, or refs."""
+    """PATCH body: changed cellar fields. Identity also sends blanks and null refs."""
     from integrations.telegram_bot import _clean_wine_data
 
     current = wine_as_current(current)
     clean = _clean_wine_data(dict(merged))
     if kind == "identity":
+        for key in IDENTITY_KEYS:
+            clean[key] = identity_value(key, merged.get(key))
         clean["description"] = str(merged.get("description") or "")[:500]
+        for key in CLEAR_REF_KEYS:
+            clean[key] = None
     payload = {}
+    skip = set(KEEP_ALWAYS) | {
+        "type", "note", "detail", "list_price", "retail_price",
+        "grape", "_fix_generation", "reference_lookup", "category_rating",
+    }
     for key, val in clean.items():
-        if key in KEEP_ALWAYS or key in REF_KEYS:
+        if key in skip:
             continue
-        if key in ("type", "note", "detail", "list_price", "retail_price",
-                   "grape", "_fix_generation"):
+        if kind != "identity" and key in REF_KEYS:
             continue
         old = current.get(key)
         if isinstance(val, list):
             if [str(x) for x in (old or [])] == [str(x) for x in val]:
                 continue
+        elif val is None and old in (None, ""):
+            continue
         elif str(old or "").strip() == str(val or "").strip():
             continue
         payload[key] = val
@@ -240,7 +271,32 @@ class FixFlow:
             return self.handler.pending_store.pop(key, None)
 
     def abandon(self, chat_id) -> bool:
-        return self.clear_session(chat_id) is not None
+        session = self.get_session(chat_id)
+        gone = self.clear_session(chat_id) is not None
+        if session and session.get("kind") == "scan":
+            self._set_fix_prompt_open(
+                None, session.get("barcode") or "", False,
+                household_id=session.get("household_id"),
+            )
+        return gone
+
+    def _set_fix_prompt_open(self, api, barcode: str, value: bool, household_id=None):
+        if not barcode:
+            return
+        if api is not None:
+            self.handler._update_pending(api, barcode, fix_prompt_open=bool(value))
+            return
+        from integrations.telegram_bot import pending_key
+
+        key = (
+            barcode if str(barcode).startswith("_")
+            else pending_key(household_id, barcode)
+        )
+        with self.handler._lock:
+            entry = self.handler.pending_store.get(key)
+            if isinstance(entry, dict):
+                entry["fix_prompt_open"] = bool(value)
+                self.handler.pending_store[key] = entry
 
     async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
         query = update.callback_query
@@ -345,6 +401,7 @@ class FixFlow:
             household_id=getattr(api, "household_id", None),
             prompt_id=getattr(query.message, "message_id", None),
         )
+        self._set_fix_prompt_open(api, barcode, True)
         await _safe_edit(
             query,
             t(loc, "fix.prompt.scan", name=html.escape(str(name), quote=False)),
@@ -374,6 +431,7 @@ class FixFlow:
             await _safe_edit(query, t(loc, "fix.expired"))
             return
         barcode = session.get("barcode") or ""
+        self._set_fix_prompt_open(api, barcode, False)
         pending = self.handler._get_pending(api, barcode) if barcode else {}
         grok = dict(pending.get("grok_merged") or {})
         if grok and barcode:
@@ -382,20 +440,30 @@ class FixFlow:
         await _safe_edit(query, t(loc, "fix.expired"))
 
     async def save_preview(self, query, api) -> None:
-        from integrations.telegram_bot import _safe_edit
+        from integrations.telegram_bot import _parse_cb, _safe_edit
 
         chat_id = str(getattr(query.message, "chat_id", "") or "")
         loc = self.locale(chat_id=chat_id)
+        button_id = _parse_cb(getattr(query, "data", "") or "").get("wine_id")
         session = self.get_session(chat_id)
         if not session or session.get("kind") != "saved":
-            await _safe_edit(query, t(loc, "fix.expired"))
+            await _safe_edit(query, t(loc, "fix.already"))
             return
         wine_id = session.get("wine_id")
+        if (
+            button_id is not None and wine_id is not None
+            and int(button_id) != int(wine_id)
+        ):
+            try:
+                await query.answer(t(loc, "fix.already"))
+            except Exception:
+                pass
+            return
         payload = dict(session.get("payload") or {})
         merged = dict(session.get("preview") or {})
         kind = session.get("preview_kind") or "fields"
         if not wine_id:
-            await _safe_edit(query, t(loc, "fix.expired"))
+            await _safe_edit(query, t(loc, "fix.already"))
             return
         store = self.handler.pending_store
         claim_key = session_key(chat_id)
@@ -409,6 +477,7 @@ class FixFlow:
             if needs_reference_refresh(kind, session.get("current"), merged):
                 self.handler._kick_enrich(
                     wine_id, chat_id, api, merged.get("name") or "",
+                    force=(kind == "identity"),
                 )
             self.clear_session(chat_id)
             wine = {}
@@ -558,7 +627,10 @@ class FixFlow:
             photos["photo_back"] = pending["photo_back"]
         if pending.get("photo_data"):
             photos["photo_data"] = pending["photo_data"]
-        fields = {"grok_merged": grok, "fix_generation": gen, "time": time.time()}
+        fields = {
+            "grok_merged": grok, "fix_generation": gen, "time": time.time(),
+            "fix_prompt_open": False,
+        }
         fields.update(photos)
         if barcode:
             if not self.handler._is_pending(api, barcode) and not pending:
@@ -613,11 +685,13 @@ class FixFlow:
                 used_original = True
         if str(barcode).startswith("_"):
             await self.handler._handle_triage_label(
-                status, grok, reuse_key=barcode, api=api, kick_refs=kick_refs,
+                status, grok, reuse_key=barcode, api=api,
+                kick_refs=kick_refs, force_refs=kick_refs,
             )
         elif barcode:
             await self.handler._show_barcode_label_confirm(
-                status, grok, barcode, api, kick_refs=kick_refs,
+                status, grok, barcode, api,
+                kick_refs=kick_refs, force_refs=kick_refs,
             )
         else:
             from integrations.telegram_bot import LABEL_HEADER, _grok_summary

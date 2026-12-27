@@ -135,7 +135,7 @@ def test_apply_correction_identity_replaces_notes_keeps_barcode():
     assert merged["grape_variety"] == "Syrah"
     assert merged["description"] == "Dark fruit and cracked pepper."
     assert merged["barcode"] == "6001240000001"
-    assert "critic_score" not in merged
+    assert merged.get("critic_score") is None
 
 
 def test_apply_correction_fields_only_patches_vintage():
@@ -145,6 +145,69 @@ def test_apply_correction_fields_only_patches_vintage():
     assert merged["name"] == "Wrong Cuvée"
     assert merged["description"] == "Notes for the wrong bottle."
     assert merged["barcode"] == "6001240000001"
+
+
+def test_apply_correction_identity_clears_stale_fields():
+    current = {
+        **WRONG,
+        "region": "Stellenbosch",
+        "appellation": "WO Coastal",
+        "vineyard": "Old block",
+        "attributes": ["chenin"],
+        "food_pairings": ["fish"],
+        "critic_score": 91,
+        "vivino_rating": 4.1,
+        "market_price": 180,
+    }
+    parsed = {
+        "kind": "identity",
+        "name": "Jar From Dirt",
+        "producer": "Stettyn",
+        "vintage": 2023,
+    }
+    kind, merged = apply_correction(current, parsed)
+    assert kind == "identity"
+    assert merged["name"] == "Jar From Dirt"
+    assert merged["grape_variety"] == ""
+    assert merged["region"] == ""
+    assert merged["appellation"] == ""
+    assert merged["vineyard"] == ""
+    assert merged["description"] == ""
+    assert merged["attributes"] == []
+    assert merged["food_pairings"] == []
+    assert merged["barcode"] == "6001240000001"
+    assert merged["critic_score"] is None
+    assert merged["vivino_rating"] is None
+    assert merged["market_price"] is None
+    assert merged["wine_type"] == "WH"
+
+
+def test_update_payload_identity_sends_blanks_and_null_refs():
+    current = wine_as_current({
+        **SAVED, "region": "Stellenbosch", "grape_variety": "Chenin Blanc",
+        "comment": "Notes for the wrong bottle.", "attributes": ["old"],
+        "critic_score": 91, "vivino_rating": 4.1, "market_price": 180,
+        "market_price_currency": "ZAR", "reference_confidence": "high",
+    })
+    parsed = {
+        "kind": "identity", "name": "Jar From Dirt", "producer": "Stettyn",
+        "vintage": 2023,
+    }
+    kind, merged = apply_correction(current, parsed)
+    payload = update_payload(merged, current, kind)
+    assert payload["name"] == "Jar From Dirt"
+    assert payload["producer"] == "Stettyn"
+    assert payload["grape_variety"] == ""
+    assert payload["region"] == ""
+    assert payload["description"] == ""
+    assert payload["attributes"] == []
+    assert payload["critic_score"] is None
+    assert payload["vivino_rating"] is None
+    assert payload["market_price"] is None
+    assert payload["market_price_currency"] is None
+    assert payload["reference_confidence"] is None
+    assert "barcode" not in payload
+    assert "rating" not in payload
 
 
 def test_update_payload_omits_barcode_and_unchanged_fields():
@@ -238,6 +301,7 @@ async def test_saved_wine_fix_details_identity_preview_and_save():
     assert "barcode" not in payload
     assert "rating" not in payload
     handler._kick_enrich.assert_called_once()
+    assert handler._kick_enrich.call_args.kwargs.get("force") is True
     assert handler._fix_flow().get_session(4242) is None
     shown = save_q.edit_message_text.call_args.args[0]
     assert "Jar From Dirt" in shown
@@ -303,7 +367,10 @@ async def test_double_tap_save_only_updates_once():
     assert any(
         "Already done" in str(c)
         for c in q2.answer.call_args_list
-    ) or handler._fix_flow().get_session(4242) is None
+    )
+    extra, extra_q = _tap(_cb("fxs", wine_id=12), message_id=99)
+    await handler._fix_flow().save_preview(extra_q, api)
+    assert "Already done" in extra_q.edit_message_text.call_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -557,3 +624,133 @@ async def test_add_photo_info_still_starts_edit_flow():
     text = query.edit_message_text.call_args.args[0]
     assert "Edit:" in text
     assert "_edit_200" in handler.pending_store
+
+
+@pytest.mark.asyncio
+async def test_enrich_does_not_overwrite_open_fix_prompt():
+    api = MagicMock()
+    api.household_id = 1
+    gate = threading.Event()
+
+    def slow_lookup(name, *a, **kw):
+        gate.wait(timeout=2)
+        return {
+            "updated": True, "critic_score": 77, "vivino_rating": 3.1,
+            "confidence": "high",
+        }
+
+    api.lookup_references.side_effect = slow_lookup
+    handler = _handler(api)
+    status = _status_msg()
+    await handler._handle_triage_label(status, dict(WRONG), photo_data=b"FRONT")
+    pending_key = next(k for k in handler.pending_store if str(k).startswith("_label_"))
+    tap, query = _tap(_cb("fx", barcode=pending_key))
+    await handler._handle_callback(tap, MagicMock())
+    prompt = query.edit_message_text.call_args.args[0]
+    assert "Fix details" in prompt
+    assert "Cancel" in _labels(query.edit_message_text.call_args.kwargs.get("reply_markup"))
+    assert handler.pending_store[pending_key].get("fix_prompt_open") is True
+    n_status = status.edit_text.call_count
+    gate.set()
+    await _drain()
+    assert status.edit_text.call_count == n_status
+    last_prompt = query.edit_message_text.call_args.args[0]
+    assert "Fix details" in last_prompt
+    assert "Cancel" in _labels(query.edit_message_text.call_args.kwargs.get("reply_markup"))
+    assert ADD_TO_CELLAR not in last_prompt
+    merged = handler.pending_store[pending_key]["grok_merged"]
+    assert merged["name"] == "Wrong Cuvée"
+    assert merged.get("critic_score") != 77
+
+
+@pytest.mark.asyncio
+async def test_identity_swap_clears_refs_and_forces_refresh():
+    api = MagicMock()
+    api.household_id = 1
+    wine = {
+        **SAVED, "critic_score": 91, "vivino_rating": 4.1,
+        "market_price": 180, "market_price_currency": "ZAR",
+        "reference_confidence": "high",
+    }
+    api.get_wine_detail.return_value = dict(wine)
+    api.update_wine.return_value = {"id": 12, "name": "Jar From Dirt"}
+    handler = _handler(api)
+    handler._correct_callback = lambda *a, **k: dict(CORRECTED)
+    handler._kick_enrich = MagicMock()
+    tap, _query = _tap(_cb("ed", wine_id=12))
+    await handler._handle_callback(tap, MagicMock())
+    update, _status = _text("Jar From Dirt Syrah 2023")
+    await handler._fix_flow().on_text(update, update.message.text)
+    save, _save_q = _tap(_cb("fxs", wine_id=12), message_id=11)
+    await handler._handle_callback(save, MagicMock())
+    payload = api.update_wine.call_args.args[1]
+    assert payload["critic_score"] is None
+    assert payload["vivino_rating"] is None
+    assert payload["market_price"] is None
+    assert payload["market_price_currency"] is None
+    assert payload["reference_confidence"] is None
+    assert "barcode" not in payload
+    handler._kick_enrich.assert_called_once()
+    assert handler._kick_enrich.call_args.kwargs.get("force") is True
+
+
+@pytest.mark.asyncio
+async def test_stale_save_button_does_not_apply_to_newer_session():
+    api = MagicMock()
+    api.household_id = 1
+    api.get_wine_detail.return_value = dict(SAVED)
+    handler = _handler(api)
+    handler._fix_flow().set_session(
+        4242, kind="saved", wine_id=15,
+        payload={"vintage": 2011}, preview={"name": "Other"},
+        preview_kind="fields",
+    )
+    stale, stale_q = _tap(_cb("fxs", wine_id=12))
+    await handler._handle_callback(stale, MagicMock())
+    api.update_wine.assert_not_called()
+    session = handler._fix_flow().get_session(4242)
+    assert session is not None
+    assert session["wine_id"] == 15
+
+
+@pytest.mark.asyncio
+async def test_fix_text_beats_typed_stock():
+    api = MagicMock()
+    api.household_id = 1
+    api.get_wine_detail.return_value = dict(SAVED)
+    api.wines_in_stock.return_value = [dict(SAVED, name="Barolo Cannubi 2018")]
+    handler = _handler(api)
+    handler.min_reply_ms = lambda: 0
+    handler._correct_callback = lambda *a, **k: {"kind": "fields", "vintage": 2021}
+    tap, _query = _tap(_cb("ed", wine_id=12))
+    await handler._handle_callback(tap, MagicMock())
+    update, status = _text("I drank one of my barolos")
+    context = MagicMock()
+    context.bot = AsyncMock()
+    await handler._unknown_text(update, context)
+    api.remove_stock.assert_not_called()
+    session = handler._fix_flow().get_session(4242)
+    assert session is not None
+    assert session.get("payload") == {"vintage": 2021}
+
+
+@pytest.mark.asyncio
+async def test_reuse_key_skips_refs_unless_forced():
+    api = MagicMock()
+    api.household_id = 1
+    handler = _handler(api)
+    handler._kick_label_refs = MagicMock()
+    status = _status_msg()
+    grok = dict(WRONG)
+    handler.pending_store["_label_1"] = {
+        "grok_merged": grok, "time": time.time(),
+        "household_id": 1, "barcode": "_label_1",
+    }
+    await handler._handle_triage_label(
+        status, grok, reuse_key="_label_1", api=api, kick_refs=True,
+    )
+    handler._kick_label_refs.assert_not_called()
+    await handler._handle_triage_label(
+        status, grok, reuse_key="_label_1", api=api, kick_refs=True, force_refs=True,
+    )
+    handler._kick_label_refs.assert_called()

@@ -919,6 +919,7 @@ def _apply_reference_patch(wine, data, sent=None):
 
     sent = set(sent) if sent is not None else None
     changed = False
+    filled = False
     for value_field, conf_field, reason_field in (
         ("critic_score", "critic_score_confidence", "critic_score_reasoning"),
         ("vivino_rating", "vivino_rating_confidence", "vivino_rating_reasoning"),
@@ -935,19 +936,25 @@ def _apply_reference_patch(wine, data, sent=None):
             if not validate_reference_field(value, conf, reason):
                 continue
         setattr(wine, value_field, value)
+        if value not in (None, ""):
+            filled = True
         changed = True
     if (sent is None or "market_price_currency" in sent) and (
         "market_price_currency" in data
     ):
         wine.market_price_currency = data.get("market_price_currency") or None
+        if wine.market_price_currency:
+            filled = True
         changed = True
     if (sent is None or "reference_confidence" in sent) and (
         "reference_confidence" in data
     ):
         wine.reference_confidence = data.get("reference_confidence") or None
+        if wine.reference_confidence:
+            filled = True
         changed = True
     if changed:
-        wine.reference_updated = timezone.now()
+        wine.reference_updated = timezone.now() if filled else None
 
 
 class WineUpdateView(ScannerAPIView):
@@ -1020,64 +1027,77 @@ class WineUpdateView(ScannerAPIView):
 
         wine.save()
 
-        # Update grape if provided
-        grape_name = data.get("grape_variety", "") if _sent("grape_variety") else ""
-        if grape_name:
+        # Update grape if provided (empty string / null clears)
+        if _sent("grape_variety"):
             from wine_cellar.apps.wine.models import Grape
-            grape, _ = Grape.objects.get_or_create(name=grape_name, user=request.user)
             wine.grapes.clear()
-            wine.grapes.add(grape)
+            grape_name = (data.get("grape_variety") or "").strip()
+            if grape_name:
+                grape, _ = Grape.objects.get_or_create(
+                    name=grape_name, user=request.user
+                )
+                wine.grapes.add(grape)
 
-        # Update region if provided
-        region_name = data.get("region", "") if _sent("region") else ""
-        if region_name:
+        # Update region if provided (empty string / null clears)
+        region_name = ""
+        if _sent("region"):
             from wine_cellar.apps.wine.models import Region
-            region, _ = Region.objects.get_or_create(
-                name=region_name, user=request.user
-            )
-            wine.region = region
+            region_name = (data.get("region") or "").strip()
+            if region_name:
+                region, _ = Region.objects.get_or_create(
+                    name=region_name, user=request.user
+                )
+                wine.region = region
+            else:
+                wine.region = None
             wine.save()
 
-        # Update appellation if provided
-        appellation_name = data.get("appellation", "") if _sent("appellation") else ""
-        if appellation_name:
+        # Update appellation if provided (empty string / null clears)
+        if _sent("appellation"):
             from wine_cellar.apps.wine.models import Appellation
-            appellation, _ = Appellation.objects.get_or_create(
-                name=appellation_name, user=request.user
-            )
-            wine.appellation = appellation
+            appellation_name = (data.get("appellation") or "").strip()
+            if appellation_name:
+                appellation, _ = Appellation.objects.get_or_create(
+                    name=appellation_name, user=request.user
+                )
+                wine.appellation = appellation
+            else:
+                wine.appellation = None
             wine.save()
 
-        # Update vineyard if provided
-        vineyard_name = data.get("vineyard", "") if _sent("vineyard") else ""
-        if vineyard_name:
+        # Update vineyard if provided (empty string / null clears)
+        if _sent("vineyard"):
             from wine_cellar.apps.wine.models import Vineyard
-            vy, _ = Vineyard.objects.get_or_create(
-                name=vineyard_name, user=request.user,
-                defaults={"region": region_name, "country": data.get("country", "")},
-            )
             wine.vineyard.clear()
-            wine.vineyard.add(vy)
+            vineyard_name = (data.get("vineyard") or "").strip()
+            if vineyard_name:
+                vy, _ = Vineyard.objects.get_or_create(
+                    name=vineyard_name, user=request.user,
+                    defaults={
+                        "region": region_name, "country": data.get("country", ""),
+                    },
+                )
+                wine.vineyard.add(vy)
 
-        # Update food pairings if provided
-        food_pairing_names = (
-            data.get("food_pairings", []) if _sent("food_pairings") else []
-        )
-        if food_pairing_names:
+        # Update food pairings if provided (empty list clears)
+        if _sent("food_pairings"):
             from wine_cellar.apps.wine.models import FoodPairing
             wine.food_pairings.clear()
-            for fp_name in food_pairing_names:
+            for fp_name in data.get("food_pairings") or []:
+                if not fp_name:
+                    continue
                 fp, _ = FoodPairing.objects.get_or_create(
                     name=fp_name, user=request.user
                 )
                 wine.food_pairings.add(fp)
 
-        # Update attributes if provided
-        attribute_names = data.get("attributes", []) if _sent("attributes") else []
-        if attribute_names:
+        # Update attributes if provided (empty list clears)
+        if _sent("attributes"):
             from wine_cellar.apps.wine.models import Attribute
             wine.attributes.clear()
-            for attr_name in attribute_names:
+            for attr_name in data.get("attributes") or []:
+                if not attr_name:
+                    continue
                 attr, _ = Attribute.objects.get_or_create(
                     name=attr_name, user=request.user
                 )

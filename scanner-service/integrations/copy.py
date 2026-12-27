@@ -1268,7 +1268,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "fix.too_short": "Gee my 'n bietjie meer — wat is verkeerd, of wat is die wyn eintlik?",
         "fix.looking": "Soek dit op\u2026",
         "fix.save_failed": "Kon dit nie nou stoor nie. Niks is verander nie — tik Save weer.",
-        "fix.already": "Already done.",
+        "fix.already": "Reeds gedoen.",
         "chat.checkout.fail": "Kon dit nie nou uithaal nie, en niks het verander nie. Tik dit oor 'n oomblik weer.",
         "chat.checkout.gone": "Daai bottel is al uit voorraad.",
         "chat.checkout.taken": "📤 <b>Uitgehaal:</b> {name}",

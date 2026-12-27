@@ -4,11 +4,12 @@ from datetime import date
 from decimal import Decimal
 
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.authtoken.models import Token
 
 from wine_cellar.apps.scanner.models import Household, HouseholdMembership
 from wine_cellar.apps.storage.models import Storage, StorageItem
-from wine_cellar.apps.wine.models import Wine
+from wine_cellar.apps.wine.models import Attribute, Grape, Region, Wine
 
 
 def _auth(client, user):
@@ -181,3 +182,90 @@ def test_patch_vintage_only_keeps_identity_notes_and_barcode(
     assert wine.barcode == "6001240000001"
     assert wine.rating == 8
     assert wine.critic_score == 91
+
+
+def test_patch_identity_clears_stale_fields_and_refs(client, db, django_user_model):
+    user, household = _owner(db, django_user_model, name="Swap")
+    grape = Grape.objects.create(name="Chenin Blanc", user=user)
+    region = Region.objects.create(name="Stellenbosch", user=user)
+    attr = Attribute.objects.create(name="old-style", user=user)
+    wine = Wine.objects.create(
+        name="Wrong Cuvée", wine_type="WH", country="ZA", vintage=2019,
+        user=user, household=household, producer="Old Estate",
+        comment="Notes for the wrong bottle.", barcode="6001240000001",
+        rating=8, critic_score=91, vivino_rating=Decimal("4.1"),
+        market_price=Decimal("180.00"), market_price_currency="ZAR",
+        reference_confidence="high", reference_updated=timezone.now(),
+        region=region,
+    )
+    wine.grapes.add(grape)
+    wine.attributes.add(attr)
+    auth = _auth(client, user)
+
+    response = auth.patch(
+        reverse("api-wine-update", kwargs={"pk": wine.pk}),
+        data={
+            "name": "Jar From Dirt",
+            "producer": "Stettyn",
+            "vintage": 2023,
+            "grape_variety": "",
+            "region": "",
+            "appellation": "",
+            "vineyard": "",
+            "description": "",
+            "food_pairings": [],
+            "attributes": [],
+            "critic_score": None,
+            "vivino_rating": None,
+            "market_price": None,
+            "market_price_currency": None,
+            "reference_confidence": None,
+        },
+        content_type="application/json",
+    )
+    assert response.status_code == 200, response.content
+    wine.refresh_from_db()
+    assert wine.name == "Jar From Dirt"
+    assert wine.producer == "Stettyn"
+    assert wine.vintage == 2023
+    assert wine.comment == ""
+    assert wine.barcode == "6001240000001"
+    assert wine.rating == 8
+    assert wine.region is None
+    assert wine.appellation is None
+    assert wine.grapes.count() == 0
+    assert wine.vineyard.count() == 0
+    assert wine.food_pairings.count() == 0
+    assert wine.attributes.count() == 0
+    assert wine.critic_score is None
+    assert wine.vivino_rating is None
+    assert wine.market_price is None
+    assert wine.market_price_currency in (None, "")
+    assert wine.reference_confidence in (None, "")
+    assert wine.reference_updated is None
+
+
+def test_patch_empty_relational_keys_omitted_leave_existing(
+    client, db, django_user_model,
+):
+    user, household = _owner(db, django_user_model, name="KeepRel")
+    grape = Grape.objects.create(name="Syrah", user=user)
+    region = Region.objects.create(name="Breedekloof", user=user)
+    wine = Wine.objects.create(
+        name="Jar From Dirt", wine_type="RE", country="ZA", vintage=2023,
+        user=user, household=household, producer="Stettyn",
+        comment="Dark fruit and cracked pepper.", region=region,
+    )
+    wine.grapes.add(grape)
+    auth = _auth(client, user)
+    response = auth.patch(
+        reverse("api-wine-update", kwargs={"pk": wine.pk}),
+        data={"vintage": 2021},
+        content_type="application/json",
+    )
+    assert response.status_code == 200, response.content
+    wine.refresh_from_db()
+    assert wine.vintage == 2021
+    assert wine.grapes.first().name == "Syrah"
+    assert wine.region.name == "Breedekloof"
+    assert wine.comment == "Dark fruit and cracked pepper."

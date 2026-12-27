@@ -86,10 +86,18 @@ class WineSerializer(serializers.ModelSerializer):
 class WineCreateSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=100)
     vintage = serializers.IntegerField(required=False, allow_null=True)
-    producer = serializers.CharField(max_length=100, required=False, default="")
-    grape_variety = serializers.CharField(max_length=100, required=False, default="")
-    region = serializers.CharField(max_length=100, required=False, default="")
-    appellation = serializers.CharField(max_length=100, required=False, default="")
+    producer = serializers.CharField(
+        max_length=100, required=False, default="", allow_blank=True,
+    )
+    grape_variety = serializers.CharField(
+        max_length=100, required=False, default="", allow_blank=True, allow_null=True,
+    )
+    region = serializers.CharField(
+        max_length=100, required=False, default="", allow_blank=True, allow_null=True,
+    )
+    appellation = serializers.CharField(
+        max_length=100, required=False, default="", allow_blank=True, allow_null=True,
+    )
     country = serializers.CharField(max_length=3, required=False, default="CH")
     abv = serializers.FloatField(required=False, allow_null=True)
     wine_type = serializers.CharField(max_length=2, required=False, default="RE")
@@ -100,12 +108,14 @@ class WineCreateSerializer(serializers.Serializer):
     price = serializers.DecimalField(
         max_digits=6, decimal_places=2, required=False, allow_null=True
     )
-    description = serializers.CharField(max_length=500, required=False, default="")
+    description = serializers.CharField(
+        max_length=500, required=False, default="", allow_blank=True,
+    )
     rating = serializers.IntegerField(
         required=False, allow_null=True, min_value=0, max_value=10
     )
     vineyard = serializers.CharField(
-        max_length=100, required=False, default="", allow_blank=True
+        max_length=100, required=False, default="", allow_blank=True, allow_null=True,
     )
     size = serializers.FloatField(required=False, allow_null=True)
     drink_by = serializers.DateField(required=False, allow_null=True)
