@@ -272,7 +272,7 @@ def test_patch_empty_relational_keys_omitted_leave_existing(
 
 
 def test_zero_stock_drank_wine_detail_and_patch(client, db, django_user_model):
-    """A bottle logged via Drank this (no live stock) is still fetchable and PATCHable."""
+    """A drank bottle with no live stock is still fetchable and PATCHable."""
     user, household = _owner(db, django_user_model, name="Drank")
     wine = Wine.objects.create(
         name="Wrong Cuvée", wine_type="WH", country="ZA", vintage=2019,
