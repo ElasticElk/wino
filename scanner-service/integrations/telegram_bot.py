@@ -1520,6 +1520,17 @@ _GRAPE_WORDS = {
     "gewurztraminer", "albarino", "vermentino", "red", "white", "rose",
     "blend",
 }
+_GENERIC_NAME_PHRASES = {
+    "red wine", "white wine", "rose wine", "table wine",
+    "sparkling wine", "dessert wine", "blanc de blancs", "blanc de blanc",
+    "blanc de noirs", "blanc de noir", "cap classique",
+    "method cap classique", "methode cap classique", "mcc", "cuvee",
+    "sparkling", "brut", "gran reserva",
+}
+_STYLE_WORDS = {
+    "blancs", "noirs", "brut", "sparkling", "cuvee", "classique",
+    "method", "methode", "mcc", "cap", "classic", "gran",
+}
 
 
 def _suggested_producer(name: str) -> str:
@@ -1607,10 +1618,48 @@ def _different_bottle_keyboard(barcode: str) -> InlineKeyboardMarkup:
     ])
 
 
+def _has_producer(data: dict) -> bool:
+    return bool(str((data or {}).get("producer") or "").strip())
+
+
+def _producers_conflict(first: dict, second: dict) -> bool:
+    a = _name_words(first.get("producer") or "")
+    b = _name_words(second.get("producer") or "")
+    return bool(a and b and not (a & b))
+
+
+def _producers_match(first: dict, second: dict) -> bool:
+    a = _name_words(first.get("producer") or "")
+    b = _name_words(second.get("producer") or "")
+    return bool(a and b and (a & b))
+
+
+def _weak_label_name(name: str) -> bool:
+    return _is_classification_name(name) or _is_generic_wine_name(name)
+
+
 def _clearly_different_label(first: dict, second: dict) -> bool:
-    """True when two Grok reads name two different wines, not a back-label."""
-    a = _name_words(first.get("name") or "")
-    b = _name_words(second.get("name") or "")
+    """True when two Grok reads name two different wines, not a back-label.
+
+    A grape-only name is a back label only when we do not already know a
+    producer, or when the second read agrees with that producer. A filled
+    producer plus a conflicting producer on the other photo is always a
+    different bottle — even if the first name is just a grape variety.
+    """
+    first_name = first.get("name") or ""
+    second_name = second.get("name") or ""
+    if _producers_conflict(first, second):
+        return True
+    first_weak = _weak_label_name(first_name)
+    second_weak = _weak_label_name(second_name)
+    if second_weak:
+        return False
+    if first_weak and (
+        not _has_producer(first) or _producers_match(first, second)
+    ):
+        return False
+    a = _name_words(first_name)
+    b = _name_words(second_name)
     if not a or not b or (a & b):
         return False
     return True
@@ -1637,6 +1686,42 @@ def _is_classification_name(name: str) -> bool:
     if not raw:
         return True
     return not _name_words(raw)
+
+
+def _identity_tokens(text: str) -> set[str]:
+    """Name words that are not a grape, colour, or style (Benguela…)."""
+    skip = _GRAPE_WORDS | _STYLE_WORDS
+    return {w for w in _name_words(text) if w not in skip}
+
+
+def _is_generic_wine_name(name: str) -> bool:
+    """True for a grape-only or style-only reading (Chardonnay, Red Wine)."""
+    raw = (name or "").strip()
+    if not raw:
+        return True
+    folded = re.sub(r"\s+", " ", _fold_accents(raw).lower()).strip()
+    if folded in _GENERIC_NAME_PHRASES:
+        return True
+    return not _identity_tokens(raw)
+
+
+def _prefer_specific_name(primary, secondary):
+    """Keep a specific cuvée; upgrade a bare grape or generic name."""
+    if not _filled(primary):
+        return secondary if _filled(secondary) else primary
+    if not _filled(secondary):
+        return primary
+    p_name, s_name = str(primary), str(secondary)
+    p_gen = _is_generic_wine_name(p_name)
+    s_gen = _is_generic_wine_name(s_name)
+    if p_gen and not s_gen:
+        return secondary
+    if not p_gen and s_gen:
+        return primary
+    p_tok, s_tok = _identity_tokens(p_name), _identity_tokens(s_name)
+    if p_tok and s_tok and p_tok < s_tok:
+        return secondary
+    return primary
 
 
 def _region_of(wine: dict) -> str:
@@ -1769,9 +1854,11 @@ def find_existing_wines(query: dict, wines: list[dict], limit: int = 3) -> list[
 
     Producer must agree when both sides have one, vintage when both have one.
     Appellation words (Dezaley, Grand Cru, …) do not count toward name overlap.
+    A grape-only overlap (Chardonnay vs Honeycomb Chardonnay) is not a match.
     """
     q_name_words = _name_words(query.get("name") or "")
     q_prod = _name_words(query.get("producer") or "")
+    q_ident = _identity_tokens(query.get("name") or "") | q_prod
     scored = []
     for wine in wines:
         w_name_words = _name_words(wine.get("name") or "")
@@ -1781,6 +1868,12 @@ def find_existing_wines(query: dict, wines: list[dict], limit: int = 3) -> list[
         name_overlap = q_name_words & w_name_words
         prod_overlap = q_prod & w_prod
         if not name_overlap and len(prod_overlap) < 2:
+            continue
+        w_ident = _identity_tokens(wine.get("name") or "") | w_prod
+        ident_overlap = q_ident & w_ident
+        if q_ident and w_ident and not ident_overlap:
+            continue
+        if not ident_overlap and name_overlap <= _GRAPE_WORDS:
             continue
         score = len(name_overlap) * 2 + len(prod_overlap)
         if _can_update_wine(query, wine):
@@ -1841,13 +1934,27 @@ def _drink_choice_label(wine: dict, limit: int = 64) -> str:
 
 
 def merge_front_back(front: dict | None, back: dict | None) -> dict:
-    """Combine two label reads. Front wins name/producer/vintage; back wins barcode/ABV."""
+    """Combine two label reads. Front keeps identity; back fills blanks.
+
+    Name never collapses to a grape-only or generic reading when the other
+    side already had a more specific cuvée. Producer is kept if filled.
+    Barcode and ABV prefer the back label.
+    """
     front = dict(front or {})
     back = dict(back or {})
     merged = {}
     for key in list(dict.fromkeys([*front, *back])):
         fv, bv = front.get(key), back.get(key)
-        if key in FRONT_WINS:
+        if key == "name":
+            # A known producer + grape variety must not become a style phrase
+            # from the back label (Chenin Blanc vs Blanc de Blancs).
+            keep_grape = (
+                _has_producer(front)
+                and _is_generic_wine_name(str(fv or ""))
+                and _is_generic_wine_name(str(bv or ""))
+            )
+            merged[key] = fv if keep_grape else _prefer_specific_name(fv, bv)
+        elif key in FRONT_WINS:
             merged[key] = fv if _filled(fv) else bv
         elif key in BACK_WINS:
             merged[key] = bv if _filled(bv) else fv
@@ -9242,22 +9349,35 @@ class TelegramBotHandler:
             )
         return True
 
-    async def _analyse_photo_bytes(self, photo_data: bytes, update) -> dict | None:
-        chat_id = str(getattr(getattr(update, "effective_chat", None), "id", "") or "")
+    async def _analyse_photo_bytes(
+        self, photo_data: bytes, update, current=None,
+    ) -> dict | None:
+        chat_id = str(
+            getattr(getattr(update, "effective_chat", None), "id", "") or "",
+        )
         currency = self._chat_id_to_currency.get(chat_id, "USD")
         country = self._chat_id_to_country.get(chat_id, "")
         loop = asyncio.get_running_loop()
         cb = self._label_analyse or self._triage_callback
         if not cb:
             return None
+        hint = ""
+        if current:
+            from integrations.grok_vision import build_additional_label_hint
+            hint = build_additional_label_hint(current)
         try:
-            result = await loop.run_in_executor(
-                None, functools.partial(cb, photo_data, currency, country),
-            )
+            if hint and self._label_analyse:
+                call = functools.partial(
+                    self._label_analyse, photo_data, currency, country, hint,
+                )
+            else:
+                call = functools.partial(cb, photo_data, currency, country)
+            result = await loop.run_in_executor(None, call)
         except Exception as e:
             logger.warning("[PHOTO] side-label analyse failed: %s", e)
             return None
-        if isinstance(result, dict) and result.get("type") in (None, "label", "barcode"):
+        types = (None, "label", "barcode")
+        if isinstance(result, dict) and result.get("type") in types:
             return result
         return result if isinstance(result, dict) else None
 
@@ -9357,7 +9477,9 @@ class TelegramBotHandler:
             return
         first = dict(entry.get("grok_merged") or {})
         first_bytes = entry.get("photo_front") or entry.get("photo_data") or b""
-        second = await self._analyse_photo_bytes(photo_data, update) or {}
+        second = await self._analyse_photo_bytes(
+            photo_data, update, current=first,
+        ) or {}
         if not force and _clearly_different_label(first, second):
             await self._ask_different_bottle(status_msg, pending_key, photo_data, update)
             return
@@ -9366,10 +9488,20 @@ class TelegramBotHandler:
         if digits:
             second["barcode"] = second.get("barcode") or digits
             self._store_side_barcode(api, pending_key, digits)
-            first = dict(self._get_pending(api, pending_key).get("grok_merged") or first)
-        first_is_back = _is_classification_name(first.get("name")) or _filled(first.get("barcode"))
-        second_is_front = not _is_classification_name(second.get("name"))
-        if first_is_back and second_is_front:
+            first = dict(
+                self._get_pending(api, pending_key).get("grok_merged") or first,
+            )
+        # A barcode just copied onto `first` from this photo must not make
+        # the front look like a back label — that used to swap sides and
+        # keep a grape-only back-label name. A grape-only name that already
+        # has a producer is still the front; only a producer-less first
+        # read may swap with a more specific second photo.
+        first_generic = (
+            _weak_label_name(first.get("name") or "")
+            and not _has_producer(first)
+        )
+        second_specific = not _weak_label_name(second.get("name") or "")
+        if first_generic and second_specific:
             front, back = second, first
             front_bytes, back_bytes = photo_data, first_bytes
         else:

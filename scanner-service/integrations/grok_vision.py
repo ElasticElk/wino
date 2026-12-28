@@ -502,11 +502,28 @@ def _current_wine_lines(current: dict | None) -> str:
         ("category", "style"),
         ("vineyard", "vineyard"),
         ("description", "tasting notes"),
+        ("abv", "abv"),
+        ("barcode", "barcode"),
     ):
         value = current.get(key)
         if value not in (None, "", []):
             bits.append(f"{label}: {value}")
     return "\n".join(bits) if bits else "(none)"
+
+
+def build_additional_label_hint(current: dict | None = None) -> str:
+    """Tell Grok this photo is the other side of a bottle we already read."""
+    return (
+        "This is another photo of the SAME bottle (often the back label). "
+        "We already identified:\n"
+        f"{_current_wine_lines(current)}\n"
+        "Fill in missing details only: vintage, ABV, region, grapes, "
+        "tasting notes, barcode, producer if missing. "
+        "Do NOT replace a specific name or producer with a grape variety "
+        "or a generic name such as Chardonnay, Syrah, or Red Wine. "
+        "Keep the identity above unless this photo clearly shows a more "
+        "specific cuvée or producer."
+    )
 
 
 def build_correction_prompt(hint: str, current: dict | None = None,
