@@ -66,15 +66,26 @@ def test_history_page_lists_names_notes_and_label_buttons():
 
     labels = [b.text for row in markup.inline_keyboard for b in row]
     assert any("Notes" in t and t.startswith("\U0001F4DD 1") for t in labels)
+    assert any(t == "\u270f\ufe0f Fix" for t in labels)
     assert any("Label" in t for t in labels)
     assert any("Older 5" in t for t in labels)
     assert not any("Newer 5" in t for t in labels)
 
-    # Wine 2 has no image — its row is notes only.
+    # Wine 2 has no image — Notes + compact Fix on one row.
     rows = markup.inline_keyboard
     wine2_row = rows[1]
-    assert len(wine2_row) == 1
-    assert "Notes" in wine2_row[0].text
+    assert [b.text for b in wine2_row] == ["\U0001F4DD 2. Notes", "\u270f\ufe0f Fix"]
+    from integrations.telegram_bot import _parse_cb
+    parsed = _parse_cb(wine2_row[1].callback_data)
+    assert parsed["action"] == "fx"
+    assert parsed["wine_id"] == 12
+    assert parsed["original"] == "dh"
+    assert parsed["page"] == 0
+    assert "barcode" not in parsed
+
+    wine1_row = rows[0]
+    assert any("Label" in b.text for b in wine1_row)
+    assert any(b.text == "\u270f\ufe0f Fix" for b in wine1_row)
 
 
 def test_history_page_older_and_newer():
@@ -108,13 +119,20 @@ def test_empty_history():
 
 
 def test_notes_view_back_keeps_the_page():
-    wine = {"name": "Chenin Blanc", "producer": "Bosman", "comment": "Wet stone."}
+    wine = {
+        "id": 11, "name": "Chenin Blanc", "producer": "Bosman",
+        "comment": "Wet stone.",
+    }
     text, markup = build_drank_notes_view(wine, page=2)
     assert "Chenin Blanc" in text
     assert "Wet stone." in text
     assert "Bosman" in text
-    back = markup.inline_keyboard[0][0]
     from integrations.telegram_bot import _parse_cb
+    rows = markup.inline_keyboard
+    assert rows[0][0].text == "\u270f\ufe0f Fix details"
+    fix = _parse_cb(rows[0][0].callback_data)
+    assert fix == {"action": "fx", "wine_id": 11, "original": "dn", "page": 2}
+    back = rows[-1][0]
     parsed = _parse_cb(back.callback_data)
     assert parsed["action"] == "dh"
     assert parsed["page"] == 2
@@ -190,7 +208,10 @@ async def test_notes_callback_shows_comment_and_back():
     assert "Green apple and wet stone." in body
     markup = query.edit_message_text.call_args.kwargs["reply_markup"]
     from integrations.telegram_bot import _parse_cb
-    parsed = _parse_cb(markup.inline_keyboard[0][0].callback_data)
+    labels = [b.text for row in markup.inline_keyboard for b in row]
+    assert "\u270f\ufe0f Fix details" in labels
+    back = markup.inline_keyboard[-1][0]
+    parsed = _parse_cb(back.callback_data)
     assert parsed == {"action": "dh", "page": 1}
 
 

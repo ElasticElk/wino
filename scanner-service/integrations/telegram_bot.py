@@ -658,6 +658,8 @@ def format_drank_at(value) -> str:
 
 def build_drank_history_view(payload: dict) -> tuple[str, InlineKeyboardMarkup | None]:
     """A page of recently drank/removed bottles with notes and label buttons."""
+    from integrations.telegram_fix import FIX_SHORT
+
     items = payload.get("items") or []
     total = int(payload.get("count") or 0)
     offset = int(payload.get("offset") or 0)
@@ -709,6 +711,11 @@ def build_drank_history_view(payload: dict) -> tuple[str, InlineKeyboardMarkup |
             f"\U0001F4DD {i}. Notes",
             callback_data=_cb("dn", wine_id=wine_id, page=page),
         )]
+        if wine_id:
+            row.append(InlineKeyboardButton(
+                FIX_SHORT,
+                callback_data=_cb("fx", wine_id=wine_id, original="dh", page=page),
+            ))
         if item.get("has_image"):
             row.append(InlineKeyboardButton(
                 "\U0001F4F8 Label",
@@ -734,6 +741,8 @@ def build_drank_history_view(payload: dict) -> tuple[str, InlineKeyboardMarkup |
 
 
 def build_drank_notes_view(wine: dict, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    from integrations.telegram_fix import FIX_DETAILS
+
     name = wine.get("name") or "Wine"
     text = f"\U0001F4DD <b>{name}</b>\n\n"
     producer = (wine.get("producer") or "").strip()
@@ -741,12 +750,17 @@ def build_drank_notes_view(wine: dict, page: int = 0) -> tuple[str, InlineKeyboa
         text += f"\U0001F464 {producer}\n\n"
     comment = (wine.get("comment") or "").strip()
     text += f"{comment}\n" if comment else "<i>No tasting notes yet.</i>\n"
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "\u2b05\ufe0f Back", callback_data=_cb("dh", page=page),
-        ),
-    ]])
-    return text, keyboard
+    wine_id = wine.get("id")
+    rows = []
+    if wine_id:
+        rows.append([InlineKeyboardButton(
+            FIX_DETAILS,
+            callback_data=_cb("fx", wine_id=wine_id, original="dn", page=page),
+        )])
+    rows.append([InlineKeyboardButton(
+        "\u2b05\ufe0f Back", callback_data=_cb("dh", page=page),
+    )])
+    return text, InlineKeyboardMarkup(rows)
 
 
 def build_stock_update_view(
@@ -7929,6 +7943,27 @@ class TelegramBotHandler:
 
                 with self._lock:
                     self.pending_store.pop(edit_key, None)
+                return_to = edit_data.get("return_to")
+                if return_to in ("dh", "dn"):
+                    from integrations.copy import t as copy_t
+                    loc = self.reply_locale(
+                        chat_id=str(getattr(query.message, "chat_id", "") or ""),
+                    )
+                    header = copy_t(
+                        loc, "fix.saved",
+                        name=html.escape(str(result.get("name") or "that wine"), quote=False),
+                    )
+                    painted = await self._fix_flow()._paint_return(
+                        query, api,
+                        {
+                            "return_to": return_to,
+                            "page": edit_data.get("page") or 0,
+                            "wine_id": wine_id,
+                        },
+                        header=header,
+                    )
+                    if painted:
+                        return
                 await _safe_edit(query,
                     f"✅ <b>Updated:</b> {result.get('name', 'Wine')}\n"
                     f"📊 In stock: {result.get('stock_count', '?')}",
@@ -10243,8 +10278,10 @@ class TelegramBotHandler:
             td_wine_id = existing["id"] if existing else (
                 hits[0]["id"] if len(hits) == 1 else None
             )
-        else:
-            keyboard = insert_fix_details(keyboard, barcode=temp_key)
+        # Always on the open scan — even when Grok matched a cellar wine.
+        # The button carries the pending key, not the hit's wine_id, so a
+        # typed correction edits this card rather than PATCHing that row.
+        keyboard = insert_fix_details(keyboard, barcode=temp_key)
         keyboard = insert_to_drink(
             keyboard,
             to_drink_button(
@@ -10347,8 +10384,8 @@ class TelegramBotHandler:
             keyboard = keyboard[:1] + extra + keyboard[1:] if keyboard else extra
         from integrations.telegram_fix import insert_fix_details
         from integrations.telegram_lists import insert_to_drink, to_drink_button
-        if not hits:
-            keyboard = insert_fix_details(keyboard, barcode=barcode)
+        # Always on the open scan — a hit is a suggestion, not a saved wine.
+        keyboard = insert_fix_details(keyboard, barcode=barcode)
         td_wine_id = hits[0]["id"] if len(hits) == 1 else None
         keyboard = insert_to_drink(
             keyboard,
