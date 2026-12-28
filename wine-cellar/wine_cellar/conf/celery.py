@@ -34,4 +34,8 @@ celery_app.conf.beat_schedule = {
         "task": "close_stale_tasteoffs",
         "schedule": crontab(minute="15", hour="3"),
     },
+    "send_telegram_broadcasts": {
+        "task": "send_telegram_broadcasts",
+        "schedule": crontab(minute="*"),
+    },
 }

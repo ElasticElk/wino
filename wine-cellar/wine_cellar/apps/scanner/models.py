@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.db import models
+from django.db.models.functions import Now
 from django.utils import timezone
 
 
@@ -114,6 +115,75 @@ class TelegramUser(models.Model):
             user=self.user
         ).select_related("household").first()
         return membership.household if membership else None
+
+
+class TelegramBroadcast(models.Model):
+    """Queued Telegram announcement, sent by celery beat.
+
+    Least-privilege raw SQL (other columns have database defaults)::
+
+        INSERT INTO scanner_telegrambroadcast (message, target)
+        VALUES ('<b>Hello</b>', 'staff');
+    """
+
+    TARGET_STAFF = "staff"
+    TARGET_NON_STAFF = "non_staff"
+    TARGET_ALL = "all"
+    TARGET_CHOICES = [
+        (TARGET_STAFF, "Staff"),
+        (TARGET_NON_STAFF, "Non-staff"),
+        (TARGET_ALL, "All"),
+    ]
+
+    STATUS_PENDING = "pending"
+    STATUS_SENDING = "sending"
+    STATUS_SENT = "sent"
+    STATUS_FAILED = "failed"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_SENDING, "Sending"),
+        (STATUS_SENT, "Sent"),
+        (STATUS_FAILED, "Failed"),
+    ]
+
+    message = models.TextField(help_text="Telegram HTML message text")
+    target = models.CharField(
+        max_length=16,
+        choices=TARGET_CHOICES,
+        default=TARGET_STAFF,
+        db_default=TARGET_STAFF,
+    )
+    purpose = models.CharField(
+        max_length=64, default="release_note", db_default="release_note",
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=STATUS_CHOICES,
+        default=STATUS_PENDING,
+        db_default=STATUS_PENDING,
+        db_index=True,
+    )
+    sent_count = models.PositiveIntegerField(default=0, db_default=0)
+    failed_count = models.PositiveIntegerField(default=0, db_default=0)
+    error_message = models.TextField(blank=True, default="", db_default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_default=Now())
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        return f"{self.purpose} ({self.target}) {self.status}"
+
+    def recipients(self):
+        """Active Telegram chats matching this broadcast's target."""
+        qs = TelegramUser.objects.filter(is_active=True)
+        if self.target == self.TARGET_NON_STAFF:
+            qs = qs.filter(user__is_staff=False)
+        elif self.target != self.TARGET_ALL:
+            qs = qs.filter(user__is_staff=True)
+        return qs.order_by("id")
 
 
 def generate_api_key():
