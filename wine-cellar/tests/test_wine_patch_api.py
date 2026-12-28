@@ -269,3 +269,58 @@ def test_patch_empty_relational_keys_omitted_leave_existing(
     assert wine.grapes.first().name == "Syrah"
     assert wine.region.name == "Breedekloof"
     assert wine.comment == "Dark fruit and cracked pepper."
+
+
+def test_zero_stock_drank_wine_detail_and_patch(client, db, django_user_model):
+    """A bottle logged via Drank this (no live stock) is still fetchable and PATCHable."""
+    user, household = _owner(db, django_user_model, name="Drank")
+    wine = Wine.objects.create(
+        name="Wrong Cuvée", wine_type="WH", country="ZA", vintage=2019,
+        user=user, household=household, producer="Old Estate",
+        comment="Notes for the wrong bottle.", barcode="6001240000001",
+        rating=8,
+    )
+    storage = Storage.objects.create(
+        name="Fridge", location="Kitchen", rows=0, columns=0,
+        user=user, household=household,
+    )
+    StorageItem.objects.create(
+        storage=storage, wine=wine, user=user, deleted=True,
+    )
+    auth = _auth(client, user)
+
+    detail = auth.get(reverse("api-wine-detail", kwargs={"pk": wine.pk}))
+    assert detail.status_code == 200, detail.content
+    body = detail.json()
+    assert body["id"] == wine.pk
+    assert body["name"] == "Wrong Cuvée"
+    assert body["stock_count"] == 0
+    assert body["items"] == []
+
+    in_stock = auth.get(reverse("api-wines-in-stock"))
+    assert in_stock.status_code == 200
+    assert all(w["id"] != wine.pk for w in in_stock.json().get("wines") or [])
+
+    history = auth.get(reverse("api-stock-history"))
+    assert history.status_code == 200
+    hist_ids = [item["wine_id"] for item in history.json().get("items") or []]
+    assert wine.pk in hist_ids
+
+    response = auth.patch(
+        reverse("api-wine-update", kwargs={"pk": wine.pk}),
+        data={"name": "Jar From Dirt", "producer": "Stettyn", "vintage": 2023},
+        content_type="application/json",
+    )
+    assert response.status_code == 200, response.content
+    wine.refresh_from_db()
+    assert wine.name == "Jar From Dirt"
+    assert wine.producer == "Stettyn"
+    assert wine.vintage == 2023
+    assert wine.barcode == "6001240000001"
+    assert wine.rating == 8
+    assert wine.comment == "Notes for the wrong bottle."
+    assert not StorageItem.objects.filter(wine=wine, deleted=False).exists()
+
+    after = auth.get(reverse("api-stock-history"))
+    names = [item["wine_name"] for item in after.json().get("items") or []]
+    assert any(n.startswith("Jar From Dirt") for n in names)

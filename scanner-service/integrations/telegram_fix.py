@@ -1,9 +1,11 @@
 """Telegram Fix details: typed (EN/AF) or photo corrections.
 
-Saved cellar wines get a preview + Save. Open scan cards re-render in place
-so Add / Drank this uses the corrected reading. Sessions live in the pending
-store keyed by chat_id (``_fix_<chat_id>``) so they survive a restart and
-never cross-talk between two chats in the same household.
+Saved cellar wines (including zero-stock bottles on /recent) get a preview
++ Save. Open scan cards — matched cellar hits included — re-render in place
+so Add / Drank this uses the corrected reading without PATCHing the hit.
+Sessions live in the pending store keyed by chat_id (``_fix_<chat_id>``) so
+they survive a restart and never cross-talk between two chats in the same
+household.
 """
 
 from __future__ import annotations
@@ -22,10 +24,14 @@ from integrations.copy import t
 logger = logging.getLogger(__name__)
 
 FIX_DETAILS = "\u270f\ufe0f Fix details"
+# Compact label for /recent rows so Notes + Fix + Label still fit on a phone.
+FIX_SHORT = "\u270f\ufe0f Fix"
 FIX_ACTIONS = {"fx", "fxc", "fxs"}
 FIX_PREFIX = "_fix_"
 # Matches the pending-store sweep so a forgotten prompt does not last forever.
 FIX_TTL_SECONDS = 600
+# Callback `original` values that send Cancel / Save back to /recent.
+DRANK_RETURN = frozenset({"dh", "dn"})
 
 IDENTITY_KEYS = (
     "name", "producer", "vintage", "grape_variety", "wine_type", "category",
@@ -401,6 +407,55 @@ class FixFlow:
             )],
         ])
 
+    def _return_fields(self, query) -> dict:
+        from integrations.telegram_bot import _parse_cb
+
+        button = _parse_cb(getattr(query, "data", "") or "")
+        original = button.get("original") or ""
+        if original not in DRANK_RETURN:
+            return {}
+        return {"return_to": original, "page": int(button.get("page") or 0)}
+
+    async def _paint_return(self, query, api, session, *, header: str = "") -> bool:
+        """Restore /recent (list or notes) after Cancel / Save. False = not a drank origin."""
+        from integrations.telegram_bot import (
+            DRANK_PAGE_SIZE,
+            _safe_edit,
+            build_drank_history_view,
+            build_drank_notes_view,
+        )
+
+        return_to = session.get("return_to") or ""
+        if return_to not in DRANK_RETURN:
+            return False
+        page = int(session.get("page") or 0)
+        wine_id = session.get("wine_id")
+        if return_to == "dn" and wine_id:
+            try:
+                wine = api.get_wine_detail(wine_id) or {}
+            except Exception:
+                wine = {}
+            if wine:
+                text, markup = build_drank_notes_view(wine, page=page)
+                if header:
+                    text = f"{header}\n\n{text}"
+                await _safe_edit(
+                    query, text, parse_mode="HTML", reply_markup=markup,
+                )
+                return True
+        try:
+            payload = api.stock_history(
+                offset=max(0, page) * DRANK_PAGE_SIZE,
+                limit=DRANK_PAGE_SIZE,
+            )
+        except Exception:
+            return False
+        text, markup = build_drank_history_view(payload)
+        if header:
+            text = f"{header}\n\n{text}"
+        await _safe_edit(query, text, parse_mode="HTML", reply_markup=markup)
+        return True
+
     async def start_saved(self, query, api, wine_id: int) -> None:
         from integrations.telegram_bot import _safe_edit
 
@@ -413,18 +468,22 @@ class FixFlow:
             wine = {}
         name = wine.get("name") or f"Wine #{wine_id}"
         await self.handler._nav().drop_pending(chat_id)
+        extra = self._return_fields(query)
         self.set_session(
             chat_id,
             kind="saved",
             wine_id=wine_id,
             household_id=getattr(api, "household_id", None),
             prompt_id=getattr(query.message, "message_id", None),
+            **extra,
         )
         # Keep the existing photo-edit reply token so a swipe-reply still works.
         with self.handler._lock:
             edit_key = f"_edit_{wine_id}"
             existing = dict(self.handler.pending_store.get(edit_key) or {})
             existing.update({"wine_id": wine_id, "time": time.time()})
+            if extra:
+                existing.update(extra)
             self.handler.pending_store[edit_key] = existing
         await _safe_edit(
             query,
@@ -487,6 +546,8 @@ class FixFlow:
             await _safe_edit(query, t(loc, "fix.expired"))
             return
         if session.get("kind") == "saved" and session.get("wine_id"):
+            if await self._paint_return(query, api, session):
+                return
             try:
                 wine = api.get_wine_detail(session["wine_id"]) or {}
             except Exception:
@@ -554,30 +615,33 @@ class FixFlow:
                     wine_id, chat_id, api, merged.get("name") or "",
                     force=(kind == "identity"),
                 )
+            return_session = {
+                "return_to": session.get("return_to"),
+                "page": session.get("page") or 0,
+                "wine_id": wine_id,
+            }
             self.clear_session(chat_id)
             wine = {}
             try:
                 wine = api.get_wine_detail(wine_id) or {}
             except Exception:
                 wine = {}
-            if wine:
+            header = t(loc, "fix.saved", name=html.escape(
+                str((wine or {}).get("name") or merged.get("name") or "that wine"),
+                quote=False,
+            ))
+            if wine and await self._paint_return(
+                query, api, return_session, header=header,
+            ):
+                pass
+            elif wine:
                 text, keyboard = self.handler._build_detail_card(wine, api=api)
-                header = t(loc, "fix.saved", name=html.escape(
-                    str(wine.get("name") or merged.get("name") or "that wine"),
-                    quote=False,
-                ))
                 await _safe_edit(
                     query, f"{header}\n\n{text}",
                     parse_mode="HTML", reply_markup=keyboard,
                 )
             else:
-                await _safe_edit(
-                    query,
-                    t(loc, "fix.saved", name=html.escape(
-                        str(merged.get("name") or "that wine"), quote=False,
-                    )),
-                    parse_mode="HTML",
-                )
+                await _safe_edit(query, header, parse_mode="HTML")
         except Exception as e:
             logger.warning("[fix] save failed: %s", e)
             release = getattr(store, "release_claim", None)
@@ -612,17 +676,20 @@ class FixFlow:
             if not payload:
                 await status.edit_text(t(loc, "fix.no_change"))
                 return True
-            self.set_session(
-                chat_id,
-                kind="saved",
-                wine_id=session.get("wine_id"),
-                household_id=session.get("household_id"),
-                prompt_id=session.get("prompt_id"),
-                preview=merged,
-                payload=payload,
-                preview_kind=kind,
-                current=current,
-            )
+            preview_fields = {
+                "kind": "saved",
+                "wine_id": session.get("wine_id"),
+                "household_id": session.get("household_id"),
+                "prompt_id": session.get("prompt_id"),
+                "preview": merged,
+                "payload": payload,
+                "preview_kind": kind,
+                "current": current,
+            }
+            if session.get("return_to") in DRANK_RETURN:
+                preview_fields["return_to"] = session["return_to"]
+                preview_fields["page"] = int(session.get("page") or 0)
+            self.set_session(chat_id, **preview_fields)
             from integrations.telegram_bot import _grok_summary
 
             summary = _grok_summary(merged)
@@ -642,9 +709,20 @@ class FixFlow:
         if session is None:
             return False
         if session.get("kind") == "saved" and session.get("wine_id"):
+            wine_id = session["wine_id"]
+            extra = {}
+            if session.get("return_to") in DRANK_RETURN:
+                extra["return_to"] = session["return_to"]
+                extra["page"] = int(session.get("page") or 0)
             self.clear_session(chat_id)
+            if extra:
+                with self.handler._lock:
+                    edit_key = f"_edit_{wine_id}"
+                    existing = dict(self.handler.pending_store.get(edit_key) or {})
+                    existing.update({"wine_id": wine_id, "time": time.time(), **extra})
+                    self.handler.pending_store[edit_key] = existing
             await self.handler._handle_edit_photo(
-                update, None, session["wine_id"], photo_data,
+                update, None, wine_id, photo_data,
             )
             return True
         if session.get("kind") != "scan":
