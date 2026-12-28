@@ -6,6 +6,7 @@ from .models import (
     HouseholdMembership,
     Scanner,
     ServiceConfig,
+    TelegramBroadcast,
     TelegramUser,
 )
 
@@ -62,6 +63,30 @@ class HouseholdInviteAdmin(admin.ModelAdmin):
     list_filter = ("kind",)
     search_fields = ("code",)
     readonly_fields = ("code", "created")
+
+
+@admin.register(TelegramBroadcast)
+class TelegramBroadcastAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "target",
+        "purpose",
+        "status",
+        "sent_count",
+        "failed_count",
+        "created_at",
+        "completed_at",
+    )
+    list_filter = ("status", "target", "purpose")
+    search_fields = ("message", "purpose")
+    readonly_fields = (
+        "sent_count",
+        "failed_count",
+        "error_message",
+        "started_at",
+        "completed_at",
+        "created_at",
+    )
 
 
 @admin.register(Scanner)

@@ -30,6 +30,7 @@ start.sh / stop.sh    # Service orchestration
 - `Household` / `HouseholdMembership` — Multi-tenant system (owner/member roles)
 - `Scanner` — Registered barcode devices with API keys + notify_users M2M
 - `TelegramUser` — Links Django users to Telegram chat IDs
+- `TelegramBroadcast` — DB-queued Telegram announcement (`staff` / `non_staff` / `all`). Celery beat task `send_telegram_broadcasts` claims `pending` rows and sends via `_send_telegram`. Raw SQL: `INSERT INTO scanner_telegrambroadcast (message, target) VALUES ('…', 'staff');`
 - `ServiceConfig` — Key-value config store (bot_token, grok_api_key, web_url, `chat_min_reply_ms`, `default_time_zone` (club quiet-hours zone fallback after the member's own zone and country (never language), before `settings.TIME_ZONE`), `feature_lists` / `feature_clubs` / …)
 - `WineList` / `WineListItem` — Personal To-drink list (**user-scoped**, not household). Club lists (`kind=club`, `owner` null, FK to `Club`) share a names-only checklist. Flag `feature_lists` (club lists also need `feature_clubs`).
 - `Club` / `ClubMembership` / `ClubInvite` / `ClubEvent` / `ClubComment` / `TasteOff` — Private wine clubs (own app `wine_cellar.apps.club`). Sharing policy is club-wide. Flag `feature_clubs`. Comments `feature_club_comments`; threads (swipe-reply, reply pings via `ClubNotice` outbox, `ClubThreadMute`, `ClubEventDelivery.kind`) `feature_club_threads` (needs clubs + comments; see docs/wine-club/phase-5-social-redesign.md); reactions + Want this (`ClubReaction`, `ClubWant`, owner pings via `ClubNotice` kind `reaction`) `feature_club_reactions` (needs clubs); Ask the club (`ClubEvent.kind=ask`, `club/relay.py`, delayed delivery with Undo, `ClubEventDelivery.kind=ask`) `feature_club_relay` (needs clubs + threads; not offered in global clubs); notifications (`ClubMembership.notify_mode`, quiet hours on `UserSettings`, `club/notify.py` policy, held `ClubNotice` rows, beat `send_club_summaries`) `feature_club_notify` (needs clubs); tasting notes (`ClubEvent.note` / `note_added_at`, `club/notes.py`, task `refresh_event_note`, offered after the vote on a real open) `feature_tasting_notes` (needs clubs); taste-offs `feature_tasteoffs`. `Club.kind=global` is staff-run, feed-only (`cellar_visibility=none`, no peek/badges/dismantle); flag `feature_global_clubs`.
@@ -178,7 +179,7 @@ Callers POST to queue, then poll the same URL with `?task_id=`. The Telegram cli
 ## Key Config Files
 - `wine-cellar/wine_cellar/conf/settings.py` — Base Django settings
 - `wine-cellar/wine_cellar/conf/docker_settings.py` — Docker/prod overrides (env vars)
-- `wine-cellar/wine_cellar/conf/celery.py` — Celery + beat schedule (drink_by_reminder at 2:30 AM daily; expire_dismantle_votes every 15 min; close_stale_tasteoffs at 03:15; flush_club_notices and send_club_summaries every minute)
+- `wine-cellar/wine_cellar/conf/celery.py` — Celery + beat schedule (drink_by_reminder at 2:30 AM daily; expire_dismantle_votes every 15 min; close_stale_tasteoffs at 03:15; flush_club_notices, send_club_summaries, and send_telegram_broadcasts every minute)
 - `scanner-service/config.yaml` — Scanner bootstrap config
 - `wine-cellar/pyproject.toml` — Project metadata, deps, test config (AGPL-3.0 license)
 
