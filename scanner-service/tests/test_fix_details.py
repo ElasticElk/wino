@@ -1324,6 +1324,55 @@ async def test_drank_photo_keeps_return_context():
 
 
 @pytest.mark.asyncio
+async def test_cellar_detail_start_clears_stale_drank_return_on_edit_key():
+    api = MagicMock()
+    api.household_id = 1
+    api.get_wine_detail.return_value = dict(SAVED)
+    api.stock_history.return_value = _drank_history(page=1)
+    handler = _handler(api)
+    tap_drank, _q1 = _tap(_cb("fx", wine_id=12, original="dh", page=1))
+    await handler._handle_callback(tap_drank, MagicMock())
+    stored = handler.pending_store["_edit_12"]
+    assert stored["return_to"] == "dh"
+    assert stored["page"] == 1
+    cancel, _cancel_q = _tap(_cb("fxc", wine_id=12))
+    await handler._handle_callback(cancel, MagicMock())
+
+    tap_detail, _q2 = _tap(_cb("ed", wine_id=12))
+    await handler._handle_callback(tap_detail, MagicMock())
+    session = handler._fix_flow().get_session(4242)
+    assert session.get("return_to") not in ("dh", "dn")
+    stored = handler.pending_store["_edit_12"]
+    assert "return_to" not in stored
+    assert "page" not in stored
+    assert stored["wine_id"] == 12
+
+
+@pytest.mark.asyncio
+async def test_drank_save_returns_to_history_when_detail_fetch_fails():
+    api = MagicMock()
+    api.household_id = 1
+    api.get_wine_detail.return_value = dict(ZERO_STOCK)
+    api.update_wine.return_value = dict(ZERO_STOCK, vintage=2021)
+    api.stock_history.return_value = _drank_history()
+    handler = _handler(api)
+    handler._correct_callback = lambda *a, **k: {"kind": "fields", "vintage": 2021}
+    handler._kick_enrich = MagicMock()
+    tap, _query = _tap(_cb("fx", wine_id=12, original="dh", page=0))
+    await handler._handle_callback(tap, MagicMock())
+    update, _status = _text("vintage is 2021")
+    await handler._fix_flow().on_text(update, update.message.text)
+    api.get_wine_detail.side_effect = Exception("gone")
+    save, save_q = _tap(_cb("fxs", wine_id=12), message_id=11)
+    await handler._handle_callback(save, MagicMock())
+    api.update_wine.assert_called_once_with(12, {"vintage": 2021})
+    api.stock_history.assert_called()
+    shown = save_q.edit_message_text.call_args.args[0]
+    assert "Recent bottles" in shown
+    assert "Saved" in shown or "gestoor" in shown.lower()
+
+
+@pytest.mark.asyncio
 async def test_cellar_detail_fix_still_returns_to_the_wine_card():
     api = MagicMock()
     api.household_id = 1

@@ -484,6 +484,9 @@ class FixFlow:
             existing.update({"wine_id": wine_id, "time": time.time()})
             if extra:
                 existing.update(extra)
+            else:
+                existing.pop("return_to", None)
+                existing.pop("page", None)
             self.handler.pending_store[edit_key] = existing
         await _safe_edit(
             query,
@@ -630,7 +633,7 @@ class FixFlow:
                 str((wine or {}).get("name") or merged.get("name") or "that wine"),
                 quote=False,
             ))
-            if wine and await self._paint_return(
+            if await self._paint_return(
                 query, api, return_session, header=header,
             ):
                 pass
