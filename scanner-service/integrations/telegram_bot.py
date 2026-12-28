@@ -1522,7 +1522,14 @@ _GRAPE_WORDS = {
 }
 _GENERIC_NAME_PHRASES = {
     "red wine", "white wine", "rose wine", "table wine",
-    "sparkling wine", "dessert wine",
+    "sparkling wine", "dessert wine", "blanc de blancs", "blanc de blanc",
+    "blanc de noirs", "blanc de noir", "cap classique",
+    "method cap classique", "methode cap classique", "mcc", "cuvee",
+    "sparkling", "brut", "gran reserva",
+}
+_STYLE_WORDS = {
+    "blancs", "noirs", "brut", "sparkling", "cuvee", "classique",
+    "method", "methode", "mcc", "cap", "classic", "gran",
 }
 
 
@@ -1611,15 +1618,44 @@ def _different_bottle_keyboard(barcode: str) -> InlineKeyboardMarkup:
     ])
 
 
+def _has_producer(data: dict) -> bool:
+    return bool(str((data or {}).get("producer") or "").strip())
+
+
+def _producers_conflict(first: dict, second: dict) -> bool:
+    a = _name_words(first.get("producer") or "")
+    b = _name_words(second.get("producer") or "")
+    return bool(a and b and not (a & b))
+
+
+def _producers_match(first: dict, second: dict) -> bool:
+    a = _name_words(first.get("producer") or "")
+    b = _name_words(second.get("producer") or "")
+    return bool(a and b and (a & b))
+
+
+def _weak_label_name(name: str) -> bool:
+    return _is_classification_name(name) or _is_generic_wine_name(name)
+
+
 def _clearly_different_label(first: dict, second: dict) -> bool:
-    """True when two Grok reads name two different wines, not a back-label."""
+    """True when two Grok reads name two different wines, not a back-label.
+
+    A grape-only name is a back label only when we do not already know a
+    producer, or when the second read agrees with that producer. A filled
+    producer plus a conflicting producer on the other photo is always a
+    different bottle — even if the first name is just a grape variety.
+    """
     first_name = first.get("name") or ""
     second_name = second.get("name") or ""
-    if (
-        _is_classification_name(first_name)
-        or _is_classification_name(second_name)
-        or _is_generic_wine_name(first_name)
-        or _is_generic_wine_name(second_name)
+    if _producers_conflict(first, second):
+        return True
+    first_weak = _weak_label_name(first_name)
+    second_weak = _weak_label_name(second_name)
+    if second_weak:
+        return False
+    if first_weak and (
+        not _has_producer(first) or _producers_match(first, second)
     ):
         return False
     a = _name_words(first_name)
@@ -1653,8 +1689,9 @@ def _is_classification_name(name: str) -> bool:
 
 
 def _identity_tokens(text: str) -> set[str]:
-    """Name words that are not a grape or colour (Benguela, honeycomb…)."""
-    return {w for w in _name_words(text) if w not in _GRAPE_WORDS}
+    """Name words that are not a grape, colour, or style (Benguela…)."""
+    skip = _GRAPE_WORDS | _STYLE_WORDS
+    return {w for w in _name_words(text) if w not in skip}
 
 
 def _is_generic_wine_name(name: str) -> bool:
@@ -1662,7 +1699,7 @@ def _is_generic_wine_name(name: str) -> bool:
     raw = (name or "").strip()
     if not raw:
         return True
-    folded = _fold_accents(raw).lower()
+    folded = re.sub(r"\s+", " ", _fold_accents(raw).lower()).strip()
     if folded in _GENERIC_NAME_PHRASES:
         return True
     return not _identity_tokens(raw)
@@ -1909,7 +1946,14 @@ def merge_front_back(front: dict | None, back: dict | None) -> dict:
     for key in list(dict.fromkeys([*front, *back])):
         fv, bv = front.get(key), back.get(key)
         if key == "name":
-            merged[key] = _prefer_specific_name(fv, bv)
+            # A known producer + grape variety must not become a style phrase
+            # from the back label (Chenin Blanc vs Blanc de Blancs).
+            keep_grape = (
+                _has_producer(front)
+                and _is_generic_wine_name(str(fv or ""))
+                and _is_generic_wine_name(str(bv or ""))
+            )
+            merged[key] = fv if keep_grape else _prefer_specific_name(fv, bv)
         elif key in FRONT_WINS:
             merged[key] = fv if _filled(fv) else bv
         elif key in BACK_WINS:
@@ -9449,15 +9493,14 @@ class TelegramBotHandler:
             )
         # A barcode just copied onto `first` from this photo must not make
         # the front look like a back label — that used to swap sides and
-        # keep a grape-only back-label name.
+        # keep a grape-only back-label name. A grape-only name that already
+        # has a producer is still the front; only a producer-less first
+        # read may swap with a more specific second photo.
         first_generic = (
-            _is_classification_name(first.get("name"))
-            or _is_generic_wine_name(first.get("name"))
+            _weak_label_name(first.get("name") or "")
+            and not _has_producer(first)
         )
-        second_specific = not (
-            _is_classification_name(second.get("name"))
-            or _is_generic_wine_name(second.get("name"))
-        )
+        second_specific = not _weak_label_name(second.get("name") or "")
         if first_generic and second_specific:
             front, back = second, first
             front_bytes, back_bytes = photo_data, first_bytes

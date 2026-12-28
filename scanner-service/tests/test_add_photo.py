@@ -8,6 +8,7 @@ import pytest
 
 from integrations.grok_vision import build_additional_label_hint
 from integrations.telegram_bot import (
+    DIFFERENT_BOTTLE,
     TelegramBotHandler,
     _cb,
     _clearly_different_label,
@@ -185,11 +186,35 @@ def test_generic_back_is_not_a_different_bottle():
     ) is False
 
 
+def test_grape_name_with_producer_conflicts_with_other_estate():
+    assert _clearly_different_label(
+        {"name": "Chenin Blanc", "producer": "Ken Forrester"},
+        {"name": "Meerlust Rubicon", "producer": "Meerlust"},
+    ) is True
+
+
+def test_grape_name_with_producer_keeps_style_phrase_as_same_bottle():
+    assert _clearly_different_label(
+        {"name": "Chenin Blanc", "producer": "Ken Forrester"},
+        {"name": "Blanc de Blancs"},
+    ) is False
+
+
 def test_two_specific_unrelated_names_are_different():
     assert _clearly_different_label(
         {"name": "Benguela Cove Chardonnay"},
         {"name": "Scaranto Chianti"},
     ) is True
+
+
+def test_merge_keeps_grape_name_over_back_style_phrase():
+    merged = merge_front_back(
+        {"name": "Chenin Blanc", "producer": "Ken Forrester"},
+        {"name": "Blanc de Blancs", "abv": 12.0},
+    )
+    assert merged["name"] == "Chenin Blanc"
+    assert merged["producer"] == "Ken Forrester"
+    assert merged["abv"] == 12.0
 
 
 def test_benguela_does_not_match_honeycomb_chardonnay():
@@ -421,6 +446,71 @@ async def test_barcode_first_pending_then_side_photo_keeps_identity():
     assert merged["producer"] == "Benguela Cove"
     assert merged["barcode"] == QUATRINO
     assert merged["abv"] == 13.5
+
+
+@pytest.mark.asyncio
+async def test_conflicting_estate_photo_asks_instead_of_overwriting():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = []
+    api.lookup_references.return_value = {"updated": False}
+    handler = _handler(api)
+    handler.set_label_analyse_callback(lambda *a, **k: {
+        "type": "label",
+        "name": "Meerlust Rubicon",
+        "producer": "Meerlust",
+        "wine_type": "RE",
+    })
+    _front_pending(handler, api, grok={
+        "type": "label",
+        "name": "Chenin Blanc",
+        "producer": "Ken Forrester",
+        "wine_type": "WH",
+    })
+    status = _status_msg()
+    update = MagicMock()
+    update.effective_chat.id = 4242
+    update.message.reply_text = AsyncMock()
+
+    await handler._attach_side_photo(status, "_label_1", b"BACK", update)
+
+    text = status.edit_text.call_args.args[0]
+    assert text == DIFFERENT_BOTTLE
+    pending = handler.pending_store["_label_1"]["grok_merged"]
+    assert pending["name"] == "Chenin Blanc"
+    assert pending["producer"] == "Ken Forrester"
+    assert pending.get("photo_back") is None
+
+
+@pytest.mark.asyncio
+async def test_style_phrase_back_label_keeps_grape_name():
+    api = MagicMock()
+    api.household_id = 1
+    api.list_all_wines.return_value = []
+    api.lookup_references.return_value = {"updated": False}
+    handler = _handler(api)
+    handler.set_label_analyse_callback(lambda *a, **k: {
+        "type": "label", "name": "Blanc de Blancs", "abv": 12.0,
+    })
+    _front_pending(handler, api, grok={
+        "type": "label",
+        "name": "Chenin Blanc",
+        "producer": "Ken Forrester",
+        "wine_type": "WH",
+    })
+    status = _status_msg()
+    update = MagicMock()
+    update.effective_chat.id = 4242
+
+    await handler._attach_side_photo(status, "_label_1", b"BACK", update)
+
+    merged = handler.pending_store["_label_1"]["grok_merged"]
+    assert merged["name"] == "Chenin Blanc"
+    assert merged["producer"] == "Ken Forrester"
+    assert merged["abv"] == 12.0
+    text = status.edit_text.call_args.args[0]
+    assert text != DIFFERENT_BOTTLE
+    assert "Chenin Blanc" in text
 
 
 @pytest.mark.asyncio
