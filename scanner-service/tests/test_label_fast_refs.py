@@ -381,3 +381,73 @@ async def test_classification_reread_runs_when_the_quick_read_won():
     text = status.edit_text.call_args.args[0]
     assert "Mischa Shiraz Estate Wine" in text
     assert ADD_TO_CELLAR in _button_labels(status)
+
+
+@pytest.mark.asyncio
+async def test_typed_add_during_preview_does_not_create_a_wine():
+    api = MagicMock()
+    handler = _handler(api)
+    handler.set_identity_callback(lambda *a, **k: dict(IDENTITY))
+    release = threading.Event()
+
+    def slow_analysis(*a, **k):
+        release.wait(timeout=2)
+        return dict(ANALYSIS)
+
+    handler.set_triage_callback(slow_analysis)
+    status = _status()
+    task = asyncio.create_task(
+        handler._handle_photo_body(_photo_update(status), MagicMock()),
+    )
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        if (handler._label_cards.get("4242:7") or {}).get("preview"):
+            break
+    typed = MagicMock()
+    typed.message.text = "Add"
+    typed.message.chat_id = 4242
+    typed.effective_chat.id = 4242
+    typed.message.reply_text = AsyncMock()
+    typed.callback_query = None
+    handled = await handler._maybe_typed_add(typed, MagicMock(), "Add")
+    assert handled is True
+    api.create_wine.assert_not_called()
+    release.set()
+    await task
+    await _drain()
+    assert ADD_TO_CELLAR in _button_labels(status)
+    api.create_wine.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_second_photo_during_preview_does_not_attach_as_a_side():
+    api = MagicMock()
+    api.lookup_references.return_value = {"updated": False}
+    handler = _handler(api)
+    handler.set_identity_callback(lambda *a, **k: dict(IDENTITY))
+    release = threading.Event()
+
+    def slow_analysis(*a, **k):
+        release.wait(timeout=2)
+        return dict(ANALYSIS)
+
+    handler.set_triage_callback(slow_analysis)
+    first = _status()
+    task = asyncio.create_task(
+        handler._handle_photo_body(_photo_update(first), MagicMock()),
+    )
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        if (handler._label_cards.get("4242:7") or {}).get("preview"):
+            break
+    second_update = _photo_update(_status())
+    second_update.message.chat_id = 4242
+    offered = await handler._maybe_handle_extra_label_photo(second_update, b"BACK")
+    assert offered is False
+    release.set()
+    await task
+    await _drain()
+    assert ADD_TO_CELLAR in _button_labels(first)
+    assert not any(
+        (v or {}).get("photo_back") for v in handler.pending_store.values()
+    )

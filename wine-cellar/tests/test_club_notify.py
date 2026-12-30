@@ -659,7 +659,9 @@ def test_crossing_15_messages_only_default_members_once(club):
     _mode(users["riley"], club_, "instant")  # explicit: not asked
     _grow(club_, 11)
     assert club_.memberships.count() == 15
-    with patch(POST, side_effect=_Mids()) as post:
+    with patch(POST, side_effect=_Mids()) as post, patch(
+        "wine_cellar.apps.club.notify.timezone.now", return_value=NOON,
+    ):
         sent = notify.announce_crossing(club_.id)
         again = notify.announce_crossing(club_.id)
     assert again == 0 and sent == 14
@@ -690,7 +692,9 @@ def test_crossing_fires_at_16_once_and_the_default_stays_digest(club):
     club_, users = club
     _enable(*FLAGS)
     _grow(club_, 12)  # 16: a batch join skipped exactly 15
-    with patch(POST, side_effect=_Mids()) as post:
+    with patch(POST, side_effect=_Mids()) as post, patch(
+        "wine_cellar.apps.club.notify.timezone.now", return_value=NOON,
+    ):
         assert notify.announce_crossing(club_.id) == 16
         assert notify.announce_crossing(club_.id) == 0
     assert post.call_count == 16

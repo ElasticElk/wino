@@ -310,7 +310,7 @@ At startup (`server.py`):
 4. Builds `filters.Chat` allow list from all chat_ids
 5. If no DB config available, falls back to `config.yaml` values
 
-**Config changes require a scanner service restart** — there is no hot-reload of DB config (except for `/adduser` and `/removeuser` bot commands which hot-add/remove chat_ids at runtime).
+**Config changes require a scanner service restart** — there is no hot-reload of DB config (except for `/adduser` and `/removeuser` bot commands which hot-add/remove chat_ids at runtime). `label_fast_refs` is the same: `set_flags` can apply it live, but the default `SCANNER_CONFIG_RELOAD_SECONDS` is `0`, so toggling it in ServiceConfig still needs a scanner restart unless that loop is turned on.
 
 ## Commands
 
