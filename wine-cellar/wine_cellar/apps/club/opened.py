@@ -64,9 +64,15 @@ def country_display(code) -> str:
     return raw
 
 
-def type_label(wine_type) -> str:
+def type_label(wine_type, locale="en") -> str:
     code = str(wine_type or "").strip().upper()
-    return WINE_TYPE_LABELS.get(code, "")
+    if not code:
+        return ""
+    key = f"club.type.{code}"
+    label = t(locale, key)
+    if label == key:
+        return WINE_TYPE_LABELS.get(code, "")
+    return label
 
 
 def split_grapes(grapes) -> list[str]:
@@ -103,10 +109,11 @@ def opened_detail_line(
     grapes=None,
     region="",
     country="",
+    locale="en",
 ) -> str:
     """Type · grapes · region, country — omit unknowns and title repeats."""
     bits = []
-    kind = type_label(wine_type)
+    kind = type_label(wine_type, locale=locale)
     if kind and not whole_words_in(kind, title):
         bits.append(kind)
 
@@ -181,6 +188,7 @@ def opened_text(
     title = wine_title(producer, wine_name, vintage)
     detail = opened_detail_line(
         title, wine_type=wine_type, grapes=grapes, region=region, country=country,
+        locale=locale,
     )
     glyph = VOTE_GLYPH.get(vote or "", "")
     quote = note_quote(note)
@@ -205,6 +213,8 @@ def opened_text(
     if vline:
         lines.extend(["", vline])
     if quote:
+        if not vline:
+            lines.append("")
         lines.append(quote)
     return _clip_to_telegram("\n".join(lines))
 

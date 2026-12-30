@@ -9,9 +9,9 @@ import pytest
 
 from integrations.label_identity import identities_match
 from integrations.telegram_bot import (
+    ADD_TO_CELLAR,
     READING_HEADER,
     TelegramBotHandler,
-    _merge_analysis_onto_committed,
 )
 from integrations.wine_cellar_api import WineCellarAPI
 
@@ -28,20 +28,6 @@ def test_identities_match_is_strict_on_producer_name_vintage():
         {"name": "Chenin", "producer": "", "vintage": None},
         {"name": "chenin", "producer": "", "vintage": None},
     )
-
-
-def test_committed_merge_never_swaps_the_bottle():
-    saved = {"name": "Shiraz", "producer": "Mischa", "vintage": 2021}
-    same = _merge_analysis_onto_committed(
-        saved, {**saved, "description": "Red berries.", "wine_type": "RE"},
-    )
-    assert same["description"] == "Red berries."
-    swapped = _merge_analysis_onto_committed(
-        saved, {"name": "Cabernet", "producer": "Other", "vintage": 2019, "abv": 13.5},
-    )
-    assert swapped["name"] == "Shiraz" and swapped["producer"] == "Mischa"
-    assert swapped["vintage"] == 2021
-    assert swapped["abv"] == 13.5
 
 
 def test_lookup_polls_every_second_by_default():
@@ -141,6 +127,60 @@ async def test_mismatch_drops_the_quick_lookup_and_does_not_paint_it():
     assert timings["identity_match"] == "no"
     painted = " ".join(str(c.args[0]) for c in status.edit_text.call_args_list)
     assert "99" not in painted
+
+
+@pytest.mark.asyncio
+async def test_mismatch_with_empty_lookup_still_searches_the_real_wine():
+    api = MagicMock()
+    api.lookup_references.return_value = {
+        "updated": True, "critic_score": 88, "vivino_rating": 4.0,
+    }
+    api.list_all_wines.return_value = []
+    handler = TelegramBotHandler(
+        bot_token="t", chat_ids=["1"], wine_cellar_api=api, pending_store={},
+    )
+    status = AsyncMock()
+    status.chat_id = 1
+    status.message_id = 9
+    analysis = {
+        "type": "label", "name": "Shiraz Estate Wine", "producer": "Mischa",
+        "vintage": 2021,
+    }
+    done = asyncio.get_event_loop().create_future()
+    done.set_result({"updated": False})
+    await handler._attach_or_apply_lookup(
+        status, analysis, api, "", None, "_label_1",
+        done, {"name": "Wrong", "producer": "Other", "vintage": 2010},
+        {"t0": 0.0},
+    )
+    tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    if tasks:
+        await asyncio.gather(*tasks)
+    assert api.lookup_references.called
+    assert api.lookup_references.call_args.args[0] == "Shiraz Estate Wine"
+
+
+@pytest.mark.asyncio
+async def test_identity_preview_is_read_only():
+    handler = TelegramBotHandler(
+        bot_token="t", chat_ids=["1"], wine_cellar_api=MagicMock(), pending_store={},
+    )
+    status = AsyncMock()
+    status.chat_id = 1
+    status.message_id = 4
+    await handler._show_identity_preview(status, {
+        "type": "label", "name": "Shiraz Estate Wine", "producer": "Mischa",
+        "vintage": 2021,
+    })
+    kwargs = status.edit_text.call_args.kwargs
+    assert kwargs.get("reply_markup") is None
+    text = status.edit_text.call_args.args[0]
+    assert "Reading the label" in text
+    assert ADD_TO_CELLAR not in text
+    assert "Drank this" not in text
+    assert handler.pending_store == {}
+    assert handler._label_cards["1:4"].get("preview") is True
+    assert "pending_key" not in handler._label_cards["1:4"]
 
 
 def test_reading_header_is_a_progress_line():

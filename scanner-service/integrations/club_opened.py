@@ -85,11 +85,22 @@ def wine_title(producer="", wine_name="", vintage=None) -> str:
     return " ".join(parts)
 
 
+def type_label(wine_type, locale="en") -> str:
+    code = str(wine_type or "").strip().upper()
+    if not code:
+        return ""
+    key = f"club.type.{code}"
+    label = t(locale, key)
+    if label == key:
+        return WINE_TYPE_LABELS.get(code, "")
+    return label
+
+
 def opened_detail_line(
-    title, wine_type="", grapes=None, region="", country="",
+    title, wine_type="", grapes=None, region="", country="", locale="en",
 ) -> str:
     bits = []
-    kind = WINE_TYPE_LABELS.get(str(wine_type or "").strip().upper(), "")
+    kind = type_label(wine_type, locale=locale)
     if kind and not whole_words_in(kind, title):
         bits.append(kind)
     remaining = [
@@ -132,6 +143,7 @@ def compact_opened_text(loc: str, event: dict) -> str:
         grapes=event.get("grapes"),
         region=event.get("region") or "",
         country=event.get("country") or "",
+        locale=loc,
     )
     wine_html = f"<b>{esc(title)}</b>"
     body = t(loc, "club.feed.opened_compact", name=esc(name), wine=wine_html)

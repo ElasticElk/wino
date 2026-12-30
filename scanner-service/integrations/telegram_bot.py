@@ -1285,29 +1285,25 @@ REFERENCE_FIELDS = (
 )
 
 
-def _merge_analysis_onto_committed(committed: dict, analysis: dict) -> dict:
-    """Keep the wine the user already saved; fill in extra analysis fields.
+def _apply_lookup_result(data: dict, result: dict | None) -> bool:
+    """Copy live-search fields onto label data. False when nothing usable."""
+    if not result or not result.get("updated"):
+        return False
+    for field in REFERENCE_FIELDS:
+        if result.get(field) is not None:
+            data[field] = result[field]
+    data["reference_confidence"] = result.get("confidence", "")
+    data["reference_lookup"] = result
+    return True
 
-    If the fuller read agrees on identity, merge everything. If it disagrees,
-    keep name/producer/vintage and only fill blanks — never swap the bottle.
-    """
-    from integrations.label_identity import identities_match
 
-    committed = dict(committed or {})
-    analysis = analysis or {}
-    if identities_match(committed, analysis):
-        out = dict(committed)
-        for key, value in analysis.items():
-            if value not in (None, "", [], {}):
-                out[key] = value
-        return out
-    out = dict(committed)
-    for key, value in analysis.items():
-        if key in ("name", "producer", "vintage"):
-            continue
-        if out.get(key) in (None, "", [], {}) and value not in (None, "", [], {}):
-            out[key] = value
-    return out
+def _cancel_lookup_task(task) -> None:
+    if task is None:
+        return
+    try:
+        task.cancel()
+    except Exception:
+        pass
 
 
 def _needs_references(data: dict) -> bool:
@@ -3376,6 +3372,9 @@ class TelegramBotHandler:
             # toggle feature_* flags keep a 0 delay.
             self._min_reply_ms = 1000
         if "label_fast_refs" in config:
+            # Applied at process start, and on each background config refresh
+            # when SCANNER_CONFIG_RELOAD_SECONDS > 0. Default reload is off, so
+            # toggling ServiceConfig.label_fast_refs needs a scanner restart.
             self._label_fast_refs = str(
                 config.get("label_fast_refs") or "on"
             ).strip().lower() not in {"off", "false", "0", "no"}
@@ -8543,14 +8542,7 @@ class TelegramBotHandler:
                     or not str(ident.get("name") or "").strip()
                 ):
                     return
-                await self._handle_triage_label(
-                    status_msg, dict(ident), photo_data, update=update,
-                    barcode=detected or "",
-                    kick_refs=False,
-                    refs_pending=True,
-                    header=READING_HEADER,
-                    reread=False,
-                )
+                await self._show_identity_preview(status_msg, ident)
 
             result, lookup_task, lookup_identity, timings = (
                 await self._triage_with_early_refs(
@@ -8563,18 +8555,22 @@ class TelegramBotHandler:
             )
         except Exception as e:
             logger.error(f"[PHOTO] Grok triage exception: {e}")
-            await status_msg.edit_text(f"Error analysing photo: {e}")
+            await self._settle_failed_analysis(
+                status_msg, lookup_task, f"Error analysing photo: {e}",
+            )
             return
 
         if not result:
             logger.error("[PHOTO] Grok triage returned None")
-            await status_msg.edit_text(PHOTO_TRIAGE_FAILED)
+            await self._settle_failed_analysis(
+                status_msg, lookup_task, PHOTO_TRIAGE_FAILED,
+            )
             return
 
         photo_type = result.get("type", "other")
         logger.info(f"[PHOTO] Grok triage result: type={photo_type}")
         if photo_type != "label" and lookup_task is not None:
-            lookup_task.cancel()
+            _cancel_lookup_task(lookup_task)
             lookup_task = None
 
         # --- Grok says it's a barcode ---
@@ -8595,45 +8591,13 @@ class TelegramBotHandler:
         # --- Grok says it's a wine label ---
         if photo_type == "label":
             logger.info(f"[PHOTO] Grok label analysis: {result.get('name', '?')}")
-            early_done = False
-            early_result = None
-            if lookup_task is not None and lookup_task.done():
-                try:
-                    early_result = lookup_task.result()
-                except Exception:
-                    early_result = None
-            from integrations.label_identity import identities_match
-            if (
-                early_result
-                and early_result.get("updated")
-                and identities_match(lookup_identity or {}, result)
-            ):
-                for field in (
-                    "critic_score", "vivino_rating", "category_rating",
-                    "market_price", "market_price_currency",
-                ):
-                    if early_result.get(field) is not None:
-                        result[field] = early_result[field]
-                result["reference_confidence"] = early_result.get("confidence", "")
-                result["reference_lookup"] = early_result
-                lookup_task = None
-                early_done = True
-                if timings is not None:
-                    timings["photo_to_rating_ms"] = int(
-                        (time.monotonic() - t0) * 1000
-                    )
-                    timings["identity_match"] = "yes"
-                    self._log_label_timing(timings)
-            reuse = (
-                (self._label_cards.get(self._card_key(status_msg)) or {}).get(
-                    "pending_key"
-                ) or ""
+            lookup_task, early_done = self._merge_done_lookup(
+                lookup_task, lookup_identity, result, timings, t0,
             )
             refs_pending = lookup_task is not None
             await self._handle_triage_label(
                 status_msg, result, photo_data, update=update,
                 barcode=detected or "",
-                reuse_key=reuse if str(reuse).startswith("_") else "",
                 kick_refs=lookup_task is None and not early_done,
                 refs_pending=refs_pending,
             )
@@ -10391,6 +10355,101 @@ class TelegramBotHandler:
             timings.get("mode") or "fast",
         )
 
+    def _merge_done_lookup(
+        self, lookup_task, lookup_identity, grok_data, timings, t0,
+    ):
+        """If the early lookup finished and matches, copy ratings onto grok_data.
+
+        Returns (lookup_task or None, early_done).
+        """
+        from integrations.label_identity import identities_match
+
+        if lookup_task is None or not lookup_task.done():
+            return lookup_task, False
+        try:
+            early_result = lookup_task.result()
+        except Exception:
+            return lookup_task, False
+        if (
+            identities_match(lookup_identity or {}, grok_data)
+            and _apply_lookup_result(grok_data, early_result)
+        ):
+            if timings is not None:
+                timings["photo_to_rating_ms"] = int(
+                    (time.monotonic() - t0) * 1000
+                )
+                timings["identity_match"] = "yes"
+                self._log_label_timing(timings)
+            return None, True
+        return lookup_task, False
+
+    def _card_blocks_action_paint(self, status_msg, api, pending_key="") -> bool:
+        """True when Add/Drank/Fix/Just looking already ran on this card."""
+        if not status_msg:
+            return False
+        card = self._label_cards.get(self._card_key(status_msg)) or {}
+        if (
+            card.get("looking") or card.get("listed") or card.get("in_progress")
+            or card.get("committed") or card.get("drunk") or card.get("wine_id")
+        ):
+            return True
+        if not pending_key:
+            return False
+        pending = self._get_pending(api, pending_key) or {}
+        return bool(
+            pending.get("fix_prompt_open")
+            or pending.get("committed")
+            or pending.get("wine_id")
+            or pending.get("drunk")
+            or pending.get("in_progress")
+        )
+
+    async def _show_identity_preview(self, status_msg, ident: dict) -> None:
+        """Read-only progress line. No Add/Drank until the full analysis lands."""
+        name = str((ident or {}).get("name") or "").strip()
+        if not name or not status_msg:
+            return
+        key = self._card_key(status_msg)
+        card = dict(self._label_cards.get(key) or {})
+        if (
+            card.get("committed") or card.get("drunk") or card.get("wine_id")
+            or card.get("looking") or card.get("in_progress") or card.get("listed")
+        ):
+            return
+        slim = {
+            "name": ident.get("name"),
+            "producer": ident.get("producer") or "",
+            "vintage": ident.get("vintage"),
+        }
+        text = READING_HEADER + _grok_summary(slim)
+        try:
+            await status_msg.edit_text(text, parse_mode="HTML", reply_markup=None)
+        except Exception as e:
+            logger.warning("[label-timing] identity preview failed: %s", e)
+            return
+        card["preview"] = True
+        card["grok_data"] = slim
+        card.pop("pending_key", None)
+        self._label_cards[key] = card
+
+    async def _settle_failed_analysis(
+        self, status_msg, lookup_task, message: str,
+    ) -> None:
+        _cancel_lookup_task(lookup_task)
+        if not status_msg:
+            return
+        card = self._label_cards.get(self._card_key(status_msg)) or {}
+        if (
+            card.get("committed") or card.get("drunk") or card.get("wine_id")
+            or card.get("looking") or card.get("in_progress") or card.get("listed")
+        ):
+            logger.info("[PHOTO] skip failure overwrite of acted-on card")
+            return
+        try:
+            await status_msg.edit_text(message)
+        except Exception as e:
+            logger.info("[PHOTO] failure message failed: %s", e)
+
     async def _lookup_refs_job(self, api, identity: dict, timings: dict) -> dict:
         loop = asyncio.get_running_loop()
         t1 = time.monotonic()
@@ -10563,7 +10622,7 @@ class TelegramBotHandler:
                 return
             timings["identity_match"] = "yes" if match_analysis else "no"
             self._log_label_timing(timings)
-            if result.get("updated") and not match_analysis:
+            if not match_analysis:
                 logger.info("[label-refs] drop lookup: identity mismatch")
                 if _needs_references(card_data) and hasattr(api, "lookup_references"):
                     self._kick_label_refs(
@@ -10607,7 +10666,12 @@ class TelegramBotHandler:
             api = self._get_api(update)
         # A pyzbar barcode from this photo wins even if another card is pending.
         # Otherwise attach only when this household has exactly one pending scan.
-        if reuse_key:
+        # A read-only identity preview is a shop photo — never steal a leftover
+        # gun-scan pending and treat the full analysis as a side label.
+        previewing = bool(
+            (self._label_cards.get(self._card_key(status_msg)) or {}).get("preview")
+        )
+        if reuse_key or previewing:
             barcode = ""
         elif not barcode:
             with self._lock:
@@ -10659,17 +10723,14 @@ class TelegramBotHandler:
                 }
                 already = bool(
                     entry.get("committed") or entry.get("wine_id") or entry.get("drunk")
+                    or entry.get("in_progress") or entry.get("fix_prompt_open")
                 )
                 if already:
-                    grok_data = _merge_analysis_onto_committed(
-                        entry.get("grok_merged") or {}, grok_data,
-                    )
+                    # Add/Drank already ran — never restore those buttons.
+                    return
                 entry["grok_merged"] = grok_data
                 entry["time"] = time.time()
                 self.pending_store[temp_key] = entry
-            if already:
-                # Add/Drank already ran — never restore those buttons.
-                return
         else:
             temp_key = self._next_label_key()
             with self._lock:
@@ -10792,25 +10853,26 @@ class TelegramBotHandler:
             barcode or temp_key, existing["id"] if existing else None, wants_refs,
         )
 
+        paint_key = barcode or temp_key
+        if self._card_blocks_action_paint(status_msg, api, paint_key):
+            self._update_pending(api, paint_key, grok_merged=grok_data)
+            return
+
         text = (header or LABEL_HEADER) + _grok_summary(grok_data) + suffix + pending_note
         await status_msg.edit_text(text, parse_mode="HTML", reply_markup=markup)
 
+        self._save_scan_card(
+            status_msg, grok_data, suffix=suffix, pending_key=temp_key,
+            pending_lookup=bool(
+                wants_refs and (kick_refs or refs_pending or force_refs)
+            ),
+            api=api,
+        )
         key = self._card_key(status_msg)
-        if len(self._label_cards) > 200:
-            self._label_cards.pop(next(iter(self._label_cards)), None)
-        prev = dict(self._label_cards.get(key) or {})
-        prev.update({
-            "suffix": suffix,
-            "looking": prev.get("looking", False),
-            "drunk": prev.get("drunk", False),
-            "grok_data": grok_data,
-            "pending_key": temp_key,
-            "wine": _taste_wine(grok_data),
-        })
-        self._note_missing_producer(grok_data, pending_key=temp_key, api=api, card=prev)
-        prev["card_key"] = key
-        self._label_cards[key] = prev
-        self._update_pending(api, temp_key, card_key=key)
+        card = self._label_cards.get(key) or {}
+        card["wine"] = _taste_wine(grok_data)
+        card.pop("preview", None)
+        self._label_cards[key] = card
 
         if wants_refs and kick_refs and (not reuse_key or force_refs):
             self._kick_label_refs(
@@ -10833,6 +10895,9 @@ class TelegramBotHandler:
         """
         if not str(grok_data.get("name") or "").strip():
             await status_msg.edit_text(UNREADABLE_LABEL)
+            return
+        if self._card_blocks_action_paint(status_msg, api, barcode):
+            self._update_pending(api, barcode, grok_merged=grok_data)
             return
         suffix = ""
         if barcode and not str(barcode).startswith("_"):
@@ -10897,7 +10962,10 @@ class TelegramBotHandler:
         )
         self._save_scan_card(
             status_msg, grok_data, suffix=suffix, pending_key=barcode,
-            pending_lookup=bool(wants_refs and (kick_refs or force_refs)), api=api,
+            pending_lookup=bool(
+                wants_refs and (kick_refs or force_refs or refs_pending)
+            ),
+            api=api,
         )
         if wants_refs and (kick_refs or force_refs):
             self._kick_label_refs(
@@ -11234,12 +11302,14 @@ class TelegramBotHandler:
                 )
             )
         except Exception as e:
-            await status_msg.edit_text(f"Error processing photo: {e}")
+            await self._settle_failed_analysis(
+                status_msg, lookup_task, f"Error processing photo: {e}",
+            )
             return
 
         if not grok_data:
             if lookup_task is not None:
-                lookup_task.cancel()
+                _cancel_lookup_task(lookup_task)
             keyboard = [
                 [InlineKeyboardButton("📸 Try another photo", callback_data=_cb("retry", barcode=barcode))],
                 [InlineKeyboardButton("✏️ Add manually", callback_data=_cb("man", barcode=barcode))],
@@ -11262,36 +11332,12 @@ class TelegramBotHandler:
         pending = self._get_pending(api, barcode)
         if pending.get("photo_data") or pending.get("photo_front"):
             if lookup_task is not None:
-                lookup_task.cancel()
+                _cancel_lookup_task(lookup_task)
             await self._attach_side_photo(status_msg, barcode, photo_data, update)
             return
-        early_done = False
-        if lookup_task is not None and lookup_task.done():
-            from integrations.label_identity import identities_match
-            try:
-                early_result = lookup_task.result()
-            except Exception:
-                early_result = None
-            if (
-                early_result
-                and early_result.get("updated")
-                and identities_match(lookup_identity or {}, grok_data)
-            ):
-                for field in (
-                    "critic_score", "vivino_rating", "category_rating",
-                    "market_price", "market_price_currency",
-                ):
-                    if early_result.get(field) is not None:
-                        grok_data[field] = early_result[field]
-                grok_data["reference_lookup"] = early_result
-                lookup_task = None
-                early_done = True
-                if timings is not None:
-                    timings["photo_to_rating_ms"] = int(
-                        (time.monotonic() - t0) * 1000
-                    )
-                    timings["identity_match"] = "yes"
-                    self._log_label_timing(timings)
+        lookup_task, early_done = self._merge_done_lookup(
+            lookup_task, lookup_identity, grok_data, timings, t0,
+        )
         self._update_pending(
             api, barcode, grok_merged=grok_data, photo_data=photo_data, photo_front=photo_data,
         )

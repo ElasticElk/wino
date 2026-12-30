@@ -4,6 +4,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
+from django.db import IntegrityError
 from django.urls import reverse
 from django.utils import timezone
 
@@ -14,6 +15,7 @@ from wine_cellar.apps.wine.refcache import (
     EMPTY_TTL,
     FAILURE_TTL,
     HIT_TTL,
+    PARTIAL_TTL,
     lookup_cached,
     store_cached,
 )
@@ -96,6 +98,44 @@ def test_empty_and_failure_expire_sooner_than_hits():
     assert abs((failed.expires_at - now - FAILURE_TTL).total_seconds()) < 5
     _, kind = lookup_cached("Unknown", "X", 2019, "EUR", "")
     assert kind == "empty_hit"
+
+
+@pytest.mark.django_db
+def test_partial_hits_expire_sooner_than_full_hits():
+    store_cached(
+        "Estate",
+        {
+            "updated": True, "critic_score": None, "vivino_rating": None,
+            "market_price": 18.0, "market_price_currency": "EUR",
+        },
+        producer="Mischa", vintage=2021, currency="EUR", country="",
+    )
+    row = ReferenceLookupCache.objects.get()
+    now = timezone.now()
+    assert PARTIAL_TTL < HIT_TTL
+    assert abs((row.expires_at - now - PARTIAL_TTL).total_seconds()) < 5
+
+
+@pytest.mark.django_db
+def test_store_cached_retries_after_integrity_error():
+    calls = {"n": 0}
+    real = ReferenceLookupCache.objects.update_or_create
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise IntegrityError("duplicate key")
+        return real(*a, **k)
+
+    with patch.object(
+        ReferenceLookupCache.objects, "update_or_create", side_effect=flaky,
+    ):
+        store_cached(
+            "Estate", HIT, producer="Mischa", vintage=2021,
+            currency="EUR", country="",
+        )
+    assert calls["n"] == 2
+    assert ReferenceLookupCache.objects.count() == 1
 
 
 @pytest.mark.django_db

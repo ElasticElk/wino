@@ -54,3 +54,17 @@ def test_detail_and_title_helpers_match_django():
         title, wine_type="RE", grapes=["Shiraz"],
         region="Wellington", country="ZA",
     ) == "Red · Wellington, South Africa"
+
+
+def test_afrikaans_compact_line_uses_afrikaans_type():
+    line = compact_opened_text("af", {
+        "actor_name": "a member",
+        "wine_name": "Shiraz Estate Wine",
+        "producer": "Mischa",
+        "vintage": 2021,
+        "wine_type": "RE",
+        "region": "Wellington",
+        "country": "ZA",
+    })
+    assert "Rooi" in line
+    assert "Red" not in line

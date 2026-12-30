@@ -84,6 +84,13 @@ Existing label buttons (`Add to cellar`, `Drank this`, `Just looking`) stay Engl
 | `club.feed.opened_compact` | {name} opened {wine} | {name} het {wine} oopgemaak |
 | `club.vote.liked` | Liked it | Het daarvan gehou |
 | `club.vote.disliked` | Didn't like it | Het nie daarvan gehou nie |
+| `club.type.RE` | Red | Rooi |
+| `club.type.WH` | White | Wit |
+| `club.type.RO` | Rosé | Rosé |
+| `club.type.SP` | Sparkling | Vonkelwyn |
+| `club.type.DE` | Dessert | Nagereg |
+| `club.type.FO` | Fortified | Versterk |
+| `club.type.OR` | Orange | Oranje |
 | `club.feed.put_back` | {name} put the {vintage} {wine} back. | {name} het die {vintage} {wine} teruggesit. |
 | `club.feed.joined` | {name} joined | {name} het aangesluit |
 | `club.muted` | Muted {name}. Opens still go to the club; you won't get pings. /club then Unmute. | {name} is stil. Oops gaan nog na die klub; jy kry nie pings nie. /club dan Unmute. |

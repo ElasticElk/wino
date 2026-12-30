@@ -13,8 +13,19 @@ from wine_cellar.apps.wine.models import ReferenceLookupCache
 logger = logging.getLogger(__name__)
 
 HIT_TTL = timedelta(days=7)
+PARTIAL_TTL = timedelta(hours=12)
 EMPTY_TTL = timedelta(minutes=15)
 FAILURE_TTL = timedelta(minutes=2)
+
+
+def _payload_is_partial(payload: dict) -> bool:
+    """True when a hit is missing critic, Vivino, or market price."""
+    data = payload or {}
+    return (
+        data.get("critic_score") is None
+        or data.get("vivino_rating") is None
+        or data.get("market_price") is None
+    )
 
 
 def lookup_cached(name, producer="", vintage=None, currency="", country=""):
@@ -43,14 +54,27 @@ def store_cached(
     empty=False,
     failed=False,
 ) -> None:
+    from django.db import IntegrityError
+
     key = cache_key(name, producer, vintage, currency, country)
-    ttl = FAILURE_TTL if failed else (EMPTY_TTL if empty else HIT_TTL)
+    if failed:
+        ttl = FAILURE_TTL
+    elif empty:
+        ttl = EMPTY_TTL
+    elif _payload_is_partial(payload or {}):
+        ttl = PARTIAL_TTL
+    else:
+        ttl = HIT_TTL
     expires = timezone.now() + ttl
-    ReferenceLookupCache.objects.update_or_create(
-        key=key,
-        defaults={
-            "payload": payload or {},
-            "empty": empty or failed,
-            "expires_at": expires,
-        },
-    )
+    defaults = {
+        "payload": payload or {},
+        "empty": empty or failed,
+        "expires_at": expires,
+    }
+    # Django 5.2 update_or_create → get_or_create already catches IntegrityError
+    # on the unique key and re-gets. Retry once more if a different constraint
+    # (or SQLite) still surfaces it.
+    try:
+        ReferenceLookupCache.objects.update_or_create(key=key, defaults=defaults)
+    except IntegrityError:
+        ReferenceLookupCache.objects.update_or_create(key=key, defaults=defaults)

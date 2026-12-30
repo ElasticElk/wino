@@ -142,9 +142,24 @@ def test_comment_card_keeps_comments_under_the_opened_layout():
 
 
 def test_afrikaans_opened_a_wine_line():
-    text = opened_text("af", "a member", 2021, "Shiraz", "down", producer="Mischa")
+    text = opened_text(
+        "af", "a member", 2021, "Shiraz", "down",
+        producer="Mischa", wine_type="RE", region="Wellington", country="ZA",
+    )
     assert "het 'n wyn oopgemaak" in text
     assert "👎" in text
+    assert "Rooi" in text
+    assert "Red" not in text
+
+
+def test_note_without_vote_has_a_blank_line_before_the_quote():
+    text = opened_text(
+        "en", "a member", 2021, "Shiraz Estate Wine", "",
+        note="Plums and spice",
+        producer="Mischa", wine_type="RE", region="Wellington", country="ZA",
+    )
+    assert "Liked it" not in text
+    assert "\n\n“Plums and spice”" in text
 
 
 @pytest.mark.django_db
@@ -207,6 +222,36 @@ def test_snapshot_syncs_want_this_and_skips_retracted_card_refresh(
     assert want.name == "Shiraz Estate Wine"
     assert want.producer == "Mischa"
     delay.assert_called_once_with(open_event.id)
+
+
+@pytest.mark.django_db
+def test_want_this_sync_caps_column_lengths(django_user_model):
+    house = Household.objects.create(name="Hillside")
+    user = django_user_model.objects.create_user(username="owner", password="pw")
+    HouseholdMembership.objects.create(user=user, household=house, role="owner")
+    wine = Wine.objects.create(
+        name="A" * 100, producer="B" * 100, vintage=2018,
+        wine_type="RE", country="ZA", household=house, user=user,
+    )
+    wine.grapes.add(Grape.objects.create(name="C" * 80, user=user))
+    wine.grapes.add(Grape.objects.create(name="D" * 80, user=user))
+    club = Club.objects.create(name="Thursday reds", cellar_visibility="none")
+    event = ClubEvent.objects.create(
+        club=club, actor=user, kind=ClubEvent.KIND_OPENED,
+        wine_name="short", producer="old", vintage=2018,
+        wine_id=wine.id, payload={"display": snapshot_from_wine(wine)},
+    )
+    lst = get_or_create_personal_list(user)
+    want = WineListItem.objects.create(
+        list=lst, name="short", producer="old", vintage=2018,
+        source="club_feed", added_by=user, payload={"event_id": event.id},
+    )
+    with patch("wine_cellar.apps.club.tasks.refresh_opened_cards.delay"):
+        sync_opened_events_for_wine(wine)
+    want.refresh_from_db()
+    assert len(want.name) == 100
+    assert len(want.producer) == 100
+    assert len(want.grape) <= 100
 
 
 @pytest.mark.django_db

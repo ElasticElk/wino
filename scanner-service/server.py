@@ -53,6 +53,8 @@ CONFIG_CACHE_PATH = os.environ.get(
 # 0 = off. A 60s poll was writing GET /api/scanner/config/ into the Django
 # access log every minute. /adduser and /removeuser still hot-update the allow
 # list; set SCANNER_CONFIG_RELOAD_SECONDS to restore a background refresh.
+# When that loop is on, set_flags (including label_fast_refs) reloads live.
+# With the default 0, toggling label_fast_refs needs a scanner restart.
 CONFIG_RELOAD_SECONDS = float(os.environ.get("SCANNER_CONFIG_RELOAD_SECONDS", "0"))
 
 

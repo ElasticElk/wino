@@ -106,6 +106,8 @@ def test_phase3_social_keys_are_present():
         "club.feed.opened_compact",
         "club.vote.liked",
         "club.vote.disliked",
+        "club.type.RE",
+        "club.type.WH",
     }
     assert t("en", "club.feed.opened_wine") == "{name} opened a wine"
     assert t("af", "club.vote.liked") == "Het daarvan gehou"

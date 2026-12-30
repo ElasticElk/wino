@@ -61,12 +61,12 @@ def _sync_want_items(event, *, old_name, old_producer, old_vintage) -> None:
     snap = snap if isinstance(snap, dict) else {}
     grape = ", ".join((snap.get("grapes") or [])[:2])
     fields = {
-        "name": event.wine_name or "wine",
-        "producer": event.producer or "",
+        "name": (event.wine_name or "wine")[:100],
+        "producer": (event.producer or "")[:100],
         "vintage": event.vintage,
-        "wine_type": snap.get("wine_type") or "",
+        "wine_type": (snap.get("wine_type") or "")[:2],
         "country": (snap.get("country") or "")[:3],
-        "grape": grape,
+        "grape": grape[:100],
     }
     by_event = qs.filter(payload__event_id=event.id)
     if by_event.exists():
