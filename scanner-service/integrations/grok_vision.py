@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 GROK_MODEL = "grok-4.3"
 TRIAGE_TIMEOUT = 60
+IDENTITY_TIMEOUT = 20
 
 # Italian and Australian labels are often set in capitals. A cellar entry is not.
 NAME_STYLE = (
@@ -24,6 +25,22 @@ NAME_STYLE = (
     "(Bin 311 Chardonnay, Contino Reserva), not the grape or appellation alone "
     "unless that is genuinely all that is printed. Producer is a proper name "
     "(Penfolds, Terre da Vino), not PENFOLDS or TERREDAVINO."
+)
+
+DESCRIPTION_STYLE = (
+    "For description: 3-4 short sentences, about 250-350 characters. "
+    "Tasting notes first (aromas, flavour, body), then one line on what makes "
+    "this grape, style or region different, then one line on when to drink it "
+    "or what to pair it with as an occasion or serving suggestion. "
+    "Plain, friendly wording. General knowledge about the grape, style or "
+    "region is fine; never invent facts about this particular wine, producer, "
+    "awards or vintage. Do not list dishes in description — food_pairings is "
+    "a separate field. "
+    "Tone example (not this bottle): \"Elegant Cabernet Franc from McGregor, "
+    "with red berries, herbal notes and fine tannins. Cab Franc is usually "
+    "lighter and more herbal than Cabernet Sauvignon, so it's a good pick if "
+    "big reds feel heavy. Try it with roast lamb, or slightly chilled on a "
+    "warm evening.\""
 )
 
 
@@ -266,7 +283,7 @@ Return a JSON object with these fields (use null for anything you can't determin
   "drink_by": "YYYY-MM-DD or null — estimated peak drinking window end date based on wine style",
   "food_pairings": ["Grilled lamb", "Hard cheese", "Dark chocolate"],
   "attributes": ["Old vine", "Organic", "Barrel-aged", "Single vineyard"],
-  "description": "Tasting notes — describe the expected flavour profile, aromas, body, and character of this wine based on the grape, region, and style. 2-3 sentences.",
+  "description": "Tasting notes, then what makes the grape/style/region different, then when to drink or pair. 3-4 short sentences, 250-350 characters.",
   "critic_score": null,
   "critic_score_confidence": "low",
   "critic_score_reasoning": null,
@@ -287,8 +304,8 @@ Category codes: DR=Dry, SD=Semi-Dry, MS=Medium Sweet, SW=Sweet. Most wines are D
 For list_price: ONLY a number printed on a shelf sticker, neck tag or price gun label actually visible in the photo. If you cannot see a printed price, this MUST be null. Do not copy market_price into list_price. Do not invent a shop price.
 For barcode: the EAN-8/EAN-13/UPC digits printed under the bars, digits only, or null if you cannot read them. Never guess a barcode.
 
-For the description field: even if tasting notes are not printed on the label, use your wine knowledge to write useful tasting notes based on the grape variety, region, and wine style.
-For food_pairings: suggest 2-4 food pairings based on your wine knowledge.
+{DESCRIPTION_STYLE}
+For food_pairings: suggest 2-4 food pairings based on your wine knowledge. Do not repeat that list in description.
 For attributes: list notable wine attributes visible on the label or inferable from the wine style (e.g. organic, biodynamic, old vine, reserve, barrel-aged, single vineyard, natural, unfiltered).
 For drink_by: estimate based on wine type, vintage, grape, and region. Simple whites/roses: 2-3 years. Quality reds: 5-15 years. Fine wines: 10-30 years.
 For size: bottle size in litres (standard=0.75, magnum=1.5, half=0.375).
@@ -306,12 +323,13 @@ def build_triage_prompt(target_currency: str = "USD", target_country: str = "") 
    {{"type": "barcode", "barcode": "the numeric EAN/UPC digits"}}
 
 2. If it shows a WINE LABEL or wine bottle, return a full analysis:
-   {{"type": "label", "name": "Cuvée in title case", "producer": "Winery in title case", "vintage": 2020, "wine_type": "RE/WH/RO/SP/DE/FO/OR", "category": "DR/SD/MS/SW", "country": "Two-letter ISO code", "region": "Wine region", "appellation": "Official appellation", "grape_variety": "Primary grape", "vineyard": "Estate/vineyard name", "abv": 13.5, "size": 0.75, "drink_by": "YYYY-MM-DD or null", "food_pairings": ["Food 1", "Food 2"], "attributes": ["Attribute 1"], "description": "Tasting notes. 2-3 sentences.", "critic_score": null, "critic_score_confidence": "low", "critic_score_reasoning": null, "vivino_rating": null, "vivino_rating_confidence": "low", "vivino_rating_reasoning": null, "market_price": null, "market_price_currency": "{target_currency}", "market_price_confidence": "low", "market_price_reasoning": null, "list_price": null, "barcode": "EAN/UPC digits or null"}}
+   {{"type": "label", "name": "Cuvée in title case", "producer": "Winery in title case", "vintage": 2020, "wine_type": "RE/WH/RO/SP/DE/FO/OR", "category": "DR/SD/MS/SW", "country": "Two-letter ISO code", "region": "Wine region", "appellation": "Official appellation", "grape_variety": "Primary grape", "vineyard": "Estate/vineyard name", "abv": 13.5, "size": 0.75, "drink_by": "YYYY-MM-DD or null", "food_pairings": ["Food 1", "Food 2"], "attributes": ["Attribute 1"], "description": "Tasting notes, then what makes the grape/style/region different, then when to drink or pair. 3-4 short sentences.", "critic_score": null, "critic_score_confidence": "low", "critic_score_reasoning": null, "vivino_rating": null, "vivino_rating_confidence": "low", "vivino_rating_reasoning": null, "market_price": null, "market_price_currency": "{target_currency}", "market_price_confidence": "low", "market_price_reasoning": null, "list_price": null, "barcode": "EAN/UPC digits or null"}}
    {NAME_STYLE}
 
    Wine type codes: RE=Red, WH=White, RO=Rose, SP=Sparkling, DE=Dessert, FO=Fortified, OR=Orange.
    Category: DR=Dry, SD=Semi-Dry, MS=Medium Sweet, SW=Sweet.
-   For description: use wine knowledge for tasting notes. For food_pairings: 2-4 suggestions. For attributes: notable traits (organic, old vine, reserve, barrel-aged, etc). For drink_by: estimate peak drinking date. For size: litres (0.75 standard).
+   {DESCRIPTION_STYLE}
+   For food_pairings: 2-4 suggestions (do not repeat them in description). For attributes: notable traits (organic, old vine, reserve, barrel-aged, etc). For drink_by: estimate peak drinking date. For size: litres (0.75 standard).
    For list_price: ONLY a number printed on a shelf sticker or price tag visible in the photo. Null if you cannot see one. Never copy market_price into list_price.
    For barcode: EAN/UPC digits printed on the label, or null. Never guess.
    {REFERENCE_INSTRUCTIONS.format(currency=target_currency, location=location)}
@@ -475,13 +493,14 @@ Return a FULL wine record as JSON (label-card shape), plus a short note:
   "wine_type": "RE/WH/RO/SP/DE/FO/OR", "category": "DR/SD/MS/SW",
   "country": "Two-letter ISO", "region": "Region", "appellation": "Appellation",
   "grape_variety": "Primary grape", "vineyard": "Estate or null",
-  "abv": 13.5, "size": 0.75, "description": "Tasting notes, 2-3 sentences.",
+  "abv": 13.5, "size": 0.75, "description": "Tasting notes, then what makes the grape/style/region different, then when to drink or pair. 3-4 short sentences.",
   "food_pairings": ["Food 1", "Food 2"], "attributes": ["Attribute"],
   "note": "One line, 15-20 words", "detail": "Two short sentences.",
   "list_price": null, "retail_price": 16,
   "market_price": null, "market_price_currency": "{target_currency}"}}
 
 Wine types: RE=Red WH=White RO=Rose SP=Sparkling DE=Dessert FO=Fortified OR=Orange.
+{DESCRIPTION_STYLE}
 Prices in {target_currency}{location}. list_price must be null.
 Return ONLY the JSON object."""
 
@@ -542,9 +561,10 @@ Decide:
 - kind "identity" if they named a different wine (wrong bottle / wrong cuvée /
   producer+name, e.g. "Stettyn Jar From Dirt Syrah 2023"). Then fill a FULL
   record: name, producer, vintage, grape_variety, wine_type, category, country,
-  region, appellation, vineyard, description (2-3 sentence tasting notes),
+  region, appellation, vineyard, description (3-4 short sentences: tasting
+  notes, what makes the grape/style/region different, when to drink or pair),
   food_pairings, attributes. Prefer live web search. Do not copy tasting notes
-  from the current (wrong) wine.
+  from the current (wrong) wine. Do not list dishes in description.
 - kind "fields" if they only fixed one or two facts (vintage, region, grape,
   producer spelling, …). Fill ONLY the changed fields; leave the rest null.
 
@@ -560,13 +580,33 @@ Return ONLY JSON:
   "country": "Two-letter ISO or null", "region": "Region or null",
   "appellation": "Appellation or null", "grape_variety": "Grape or null",
   "vineyard": "Estate or null",
-  "description": "Tasting notes or null",
+  "description": "Tasting notes, then what makes the grape/style/region different, then when to drink or pair — or null",
   "food_pairings": ["Food"] or null, "attributes": ["Attr"] or null,
   "abv": 13.5 or null, "drink_by": null}}
 
 Wine types: RE=Red WH=White RO=Rose SP=Sparkling DE=Dessert FO=Fortified OR=Orange.
 Prices in {target_currency}{location} are not needed here.
 Return ONLY the JSON object."""
+
+
+def build_identity_prompt() -> str:
+    """Tiny vision prompt: type plus name, producer, vintage. Nothing else."""
+    return f"""Look at this photo. Return ONLY a JSON object, no markdown.
+
+If it is a wine label or bottle:
+{{"type": "label", "name": "Cuvée in title case", "producer": "Winery in title case or null", "vintage": 2021}}
+
+If it is a barcode (black and white bars with numbers):
+{{"type": "barcode", "barcode": "the numeric EAN/UPC digits"}}
+
+If it shows more than one wine (list, shelf, several bottles):
+{{"type": "winelist"}}
+
+Otherwise:
+{{"type": "other"}}
+
+{NAME_STYLE}
+Vintage is the four-digit year on the label, or null. Use null for producer if you cannot read one. Do not add tasting notes, scores or other fields."""
 
 
 CURRENCY_SYMBOL_CODES = {"\u00a3": "GBP", "$": "USD", "\u20ac": "EUR", "R": "ZAR",
@@ -629,7 +669,7 @@ class GrokVisionAPI:
                     ],
                 }
             ],
-            "max_tokens": 1024,
+            "max_tokens": 1536,
             "temperature": 0.0,
         }
 
@@ -697,7 +737,7 @@ class GrokVisionAPI:
                     ],
                 }
             ],
-            "max_tokens": 1024,
+            "max_tokens": 1536,
             "temperature": 0.0,
         }
 
@@ -754,6 +794,59 @@ class GrokVisionAPI:
                 return None
         logger.error(f"Grok triage failed: {last_error}")
         return None
+
+
+    def read_label_identity(self, photo_bytes: bytes, target_currency: str = "USD",
+                            target_country: str = "") -> dict | None:
+        """Quick type + name/producer/vintage. Currency args unused; same shape as triage."""
+        b64_image = base64.b64encode(photo_bytes).decode("utf-8")
+        payload = {
+            "model": GROK_MODEL,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64_image}"},
+                    },
+                    {"type": "text", "text": build_identity_prompt()},
+                ],
+            }],
+            "max_tokens": 160,
+            "temperature": 0.0,
+        }
+        try:
+            resp = requests.post(
+                f"{self.base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=IDENTITY_TIMEOUT,
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+            content = content.strip()
+            if content.startswith("```"):
+                content = content.split("\n", 1)[1]
+                content = content.rsplit("```", 1)[0]
+                content = content.strip()
+            data = json.loads(content)
+            photo_type = data.get("type", "other")
+            logger.info("Grok identity: type=%s", photo_type)
+            if photo_type == "label":
+                data = polish_extracted_fields(data)
+            return data
+        except requests.Timeout as e:
+            logger.warning("Grok identity timed out: %s", e)
+            return None
+        except requests.RequestException as e:
+            logger.warning("Grok identity failed: %s", e)
+            return None
+        except (json.JSONDecodeError, KeyError, IndexError) as e:
+            logger.warning("Failed to parse Grok identity response: %s", e)
+            return None
 
 
     def analyse_wine_list(self, photo_bytes: bytes, cellar_summary: str = "",

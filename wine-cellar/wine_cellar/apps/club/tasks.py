@@ -14,7 +14,6 @@ from django.utils.html import escape
 from wine_cellar.apps.club.copy import (
     comment_card_text,
     locale_for_user,
-    opened_text,
     put_back_text,
     t,
     trophy_text,
@@ -31,6 +30,7 @@ from wine_cellar.apps.club.models import (
     TasteOff,
 )
 from wine_cellar.apps.club.notes import visible_note
+from wine_cellar.apps.club.opened import display_fields, opened_from_event
 from wine_cellar.apps.scanner.flags import flag_on
 from wine_cellar.apps.scanner.models import Household, TelegramUser
 from wine_cellar.apps.storage.models import StorageItem
@@ -146,6 +146,82 @@ def _opened_markup(event, loc):
     return {"inline_keyboard": rows}
 
 
+def _opened_card_html(loc, actor, event, comments=None) -> str:
+    """Full opened card, with comments when the edit-the-card path is on."""
+    from wine_cellar.apps.club.notes import visible_note
+
+    fields = display_fields(event)
+    return comment_card_text(
+        loc,
+        actor,
+        fields.get("vintage"),
+        fields.get("wine_name") or "",
+        event.vote,
+        comments or [],
+        note=visible_note(event),
+        producer=fields.get("producer") or "",
+        wine_type=fields.get("wine_type") or "",
+        grapes=fields.get("grapes"),
+        region=fields.get("region") or "",
+        country=fields.get("country") or "",
+    )
+
+
+def _edit_opened_deliveries(event, token, text_for) -> int:
+    """Silently edit existing card copies. Never sends a new message."""
+    edited = 0
+    cards = event.deliveries.filter(
+        kind=ClubEventDelivery.KIND_CARD, message_id__isnull=False,
+    )
+    for delivery in cards:
+        tu = TelegramUser.objects.filter(
+            chat_id=delivery.chat_id, is_active=True,
+        ).select_related("user").first()
+        loc = locale_for_user(tu.user) if tu is not None else "en"
+        text = text_for(loc)
+        try:
+            result = _send(
+                token, delivery.chat_id, text,
+                purpose="club_card",
+                reply_markup=_opened_markup(event, loc),
+                message_id=delivery.message_id,
+            )
+        except Exception:
+            logger.warning("opened card edit failed", exc_info=True)
+            continue
+        if result not in (False, None):
+            edited += 1
+    return edited
+
+
+@shared_task(name="refresh_opened_cards")
+def refresh_opened_cards(event_id):
+    """A wine's displayed details changed: edit delivered cards in place.
+
+    Retracted events are left alone so a put-back is never revived. Members
+    who never got a card (muted) still get nothing.
+    """
+    event = (
+        ClubEvent.objects.select_related("club", "actor").filter(id=event_id).first()
+    )
+    if event is None or event.retracted or event.kind != ClubEvent.KIND_OPENED:
+        return 0
+    token = _bot_token()
+    if not token:
+        return 0
+    from wine_cellar.apps.club.services import display_name
+
+    actor = display_name(event.actor) if event.actor_id else ""
+    comments = []
+    if flag_on("feature_club_comments") and not flag_on("feature_club_threads"):
+        comments = _comment_pairs(event)
+        if len(comments) > 3:
+            comments = []
+    return _edit_opened_deliveries(
+        event, token, lambda loc: _opened_card_html(loc, actor, event, comments),
+    )
+
+
 def _edit_markup(token, chat_id, message_id, markup) -> str:
     """editMessageReplyMarkup. '' when fine or harmless, else an error."""
     import requests
@@ -259,6 +335,8 @@ def publish_club_event(item_id, actor_id, kind):
     for membership in memberships:
         club = membership.club
         if kind == ClubEvent.KIND_OPENED or kind == "opened":
+            from wine_cellar.apps.club.opened import snapshot_from_wine
+
             defaults = {
                 "actor_id": actor_id,
                 "wine_name": wine_name,
@@ -266,6 +344,7 @@ def publish_club_event(item_id, actor_id, kind):
                 "producer": producer,
                 "wine_id": wine_id,
                 "vote": vote,
+                "payload": {"display": snapshot_from_wine(wine)},
             }
             try:
                 event, created = ClubEvent.objects.get_or_create(
@@ -294,6 +373,9 @@ def publish_club_event(item_id, actor_id, kind):
                 event.note = ""  # a re-open is a new open: a new note
                 event.note_added_at = None
                 event.created = timezone.now()
+                payload = dict(event.payload or {})
+                payload["display"] = snapshot_from_wine(wine)
+                event.payload = payload
                 event.save()
                 deliver_club_event.delay(event.id)
         elif kind in (ClubEvent.KIND_VOTED, "voted"):
@@ -424,10 +506,8 @@ def deliver_club_event(event_id):
                     loc, escape(actor), event.vintage, escape(event.wine_name),
                 )
             else:
-                text = opened_text(
-                    loc, escape(actor), event.vintage, escape(event.wine_name),
-                    event.vote,
-                    note=visible_note(event),
+                text = opened_from_event(
+                    loc, actor, event, note=visible_note(event),
                 )
                 markup = _opened_markup(event, loc)
             delivery = ClubEventDelivery.objects.filter(
@@ -785,11 +865,7 @@ def refresh_event_note(event_id):
             chat_id=delivery.chat_id, is_active=True,
         ).select_related("user").first()
         loc = locale_for_user(tu.user) if tu is not None else "en"
-        text = comment_card_text(
-            loc, escape(actor), event.vintage, escape(event.wine_name),
-            event.vote, comments,
-            note=visible_note(event),
-        )
+        text = _opened_card_html(loc, actor, event, comments=comments)
         try:
             result = _send(
                 token, delivery.chat_id, text,
@@ -834,11 +910,7 @@ def refresh_event_comment_card(event_id):
             chat_id=delivery.chat_id, is_active=True,
         ).select_related("user").first()
         loc = locale_for_user(tu.user) if tu is not None else "en"
-        text = comment_card_text(
-            loc, escape(actor), event.vintage, escape(event.wine_name),
-            event.vote, comments,
-            note=visible_note(event),
-        )
+        text = _opened_card_html(loc, actor, event, comments=comments)
         markup = _opened_markup(event, loc)
         _send(
             token, delivery.chat_id, text,

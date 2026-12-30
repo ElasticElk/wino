@@ -311,14 +311,15 @@ def test_flag_off_hides_stored_notes_everywhere(client, world):
 # -- card, thread, summary --------------------------------------------------
 def test_card_text_quotes_and_escapes_the_note():
     text = opened_text("en", "Riley", 2019, "Syrah", "up", note="Plums <b> & pepper")
-    lines = text.split("\n")
-    assert lines[0].startswith("\U0001F377")
-    assert lines[1] == "“Plums &lt;b&gt; &amp; pepper”"
+    assert text.startswith("\U0001F377")
+    assert "<b>Syrah 2019</b>" in text
+    assert "👍 Liked it" in text
+    assert "“Plums &lt;b&gt; &amp; pepper”" in text
     assert "“" not in opened_text("en", "Riley", 2019, "Syrah", "up")
     card = comment_card_text(
         "af", "Riley", 2019, "Syrah", "up", [("Sam", "Nice")], note="Plums",
     )
-    assert card.split("\n")[1] == "“Plums”" and "Sam: Nice" in card
+    assert "“Plums”" in card and "Sam: Nice" in card
 
 
 def test_note_edits_existing_cards_in_place_silently(world):
@@ -561,16 +562,21 @@ def test_user_strings_are_escaped_exactly_once(world):
     with patch(SEND, return_value=11) as send:
         deliver_club_event(event.id)
     assert send.call_count
+    title_html = f"<b>W{esc} 2019</b>"
     for text in texts(send):
         assert f"A{esc}" in text and f"W{esc}" in text
-        assert "&amp;amp;" not in text and "<b>" not in text
+        assert "&amp;amp;" not in text
+        assert title_html in text
+        assert "<b>" not in text.replace(title_html, "TITLE")
     with patch(SEND, return_value=11) as send:
         refresh_event_note(event.id)
         refresh_event_comment_card(event.id)
     assert send.call_count
     for text in texts(send):
         assert f"A{esc}" in text and f"W{esc}" in text
-        assert "&amp;amp;" not in text and "<b>" not in text
+        assert "&amp;amp;" not in text
+        assert title_html in text
+        assert "<b>" not in text.replace(title_html, "TITLE")
     with patch(SEND, return_value=11) as send:
         club_widen_notice(club.id)
         notify_kicked(club.name, ["100"])

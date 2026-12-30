@@ -9,6 +9,10 @@ import html
 MESSAGES = {
     "en": {
         "club.feed.opened": "{name} opened a {vintage} {wine}",
+        "club.feed.opened_wine": "{name} opened a wine",
+        "club.feed.opened_compact": "{name} opened {wine}",
+        "club.vote.liked": "Liked it",
+        "club.vote.disliked": "Didn't like it",
         "club.feed.put_back": "{name} put the {vintage} {wine} back.",
         "club.feed.joined": "{name} joined",
         "club.hh.notice": (
@@ -95,6 +99,10 @@ MESSAGES = {
     },
     "af": {
         "club.feed.opened": "{name} het 'n {vintage} {wine} oopgemaak",
+        "club.feed.opened_wine": "{name} het 'n wyn oopgemaak",
+        "club.feed.opened_compact": "{name} het {wine} oopgemaak",
+        "club.vote.liked": "Het daarvan gehou",
+        "club.vote.disliked": "Het nie daarvan gehou nie",
         "club.feed.put_back": "{name} het die {vintage} {wine} teruggesit.",
         "club.feed.joined": "{name} het aangesluit",
         "club.hh.notice": (
@@ -222,21 +230,14 @@ def note_quote(note) -> str:
     return "\u201c" + html.escape(note) + "\u201d"
 
 
-def opened_text(locale, actor_name, vintage, wine_name, vote="", note="") -> str:
-    phrase = wine_phrase(vintage, wine_name)
-    body = t(
-        locale, "club.feed.opened",
-        name=actor_name, vintage="", wine=phrase,
+def opened_text(
+    locale, actor_name, vintage, wine_name, vote="", note="", **extra,
+) -> str:
+    from wine_cellar.apps.club.opened import opened_text as _opened
+
+    return _opened(
+        locale, actor_name, vintage, wine_name, vote, note, **extra,
     )
-    body = " ".join(body.split())
-    glyph = VOTE_GLYPH.get(vote or "", "")
-    line = f"\U0001F377 {body}"
-    if glyph:
-        line = f"{line} {glyph}"
-    quote = note_quote(note)
-    if quote:
-        line = f"{line}\n{quote}"
-    return line
 
 
 def put_back_text(locale, actor_name, vintage, wine_name) -> str:
@@ -249,22 +250,14 @@ def put_back_text(locale, actor_name, vintage, wine_name) -> str:
 
 
 def comment_card_text(
-    locale, actor_name, vintage, wine_name, vote, comments, note="",
+    locale, actor_name, vintage, wine_name, vote, comments, note="", **extra,
 ) -> str:
     """Opened card plus up to 5 escaped comments. `comments` is [(name, text), ...]."""
-    head = opened_text(locale, actor_name, vintage, wine_name, vote, note=note)
-    if not comments:
-        return head
-    lines = [head, ""]
-    shown = list(comments)[:5]
-    for name, text in shown:
-        who = html.escape(name or "")
-        note = html.escape(text or "")
-        lines.append(f"{who}: {note}")
-    extra = len(comments) - 5
-    if extra > 0:
-        lines.append(t(locale, "club.comment.more", n=extra))
-    return "\n".join(lines)
+    from wine_cellar.apps.club.opened import comment_card_text as _card
+
+    return _card(
+        locale, actor_name, vintage, wine_name, vote, comments, note=note, **extra,
+    )
 
 
 def trophy_text(locale, title, rankings) -> str:

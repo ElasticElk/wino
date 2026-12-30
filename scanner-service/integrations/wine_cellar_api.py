@@ -282,7 +282,7 @@ class WineCellarAPI:
         }
 
     def lookup_references(self, name: str, producer: str = "", vintage=None,
-                          wait_seconds: int = 120, poll_seconds: int = 5,
+                          wait_seconds: int = 120, poll_seconds: int = 1,
                           **hints) -> dict:
         """Ask Grok for critic / Vivino / market price for a wine we don't own.
 

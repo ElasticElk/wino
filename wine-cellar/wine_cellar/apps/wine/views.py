@@ -248,6 +248,10 @@ class WineUpdateView(HouseholdScopedMixin, FormView):
         wine.attributes.set(attributes)
         wine.source.set(source)
 
+        from wine_cellar.apps.club.sync import sync_opened_events_for_wine
+
+        sync_opened_events_for_wine(wine)
+
         for form_field, image_type in image_fields_map.items():
             image = cleaned_data.get(form_field)
             existing_image = WineImage.objects.filter(

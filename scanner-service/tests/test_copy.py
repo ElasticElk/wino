@@ -102,7 +102,13 @@ def test_phase3_social_keys_are_present():
         "club.list.title",
         "club.list.empty",
         "club.td.off",
+        "club.feed.opened_wine",
+        "club.feed.opened_compact",
+        "club.vote.liked",
+        "club.vote.disliked",
     }
+    assert t("en", "club.feed.opened_wine") == "{name} opened a wine"
+    assert t("af", "club.vote.liked") == "Het daarvan gehou"
     assert required <= catalog_keys("en")
     assert required <= catalog_keys("af")
     assert t("en", "club.comment.btn") == "Say something"

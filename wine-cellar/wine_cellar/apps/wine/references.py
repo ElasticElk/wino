@@ -164,6 +164,16 @@ def perform_reference_lookup(
 
     currency, target_country = _currency_country_for(user_id)
 
+    from wine_cellar.apps.wine.refcache import lookup_cached, store_cached
+
+    cached, cache_kind = lookup_cached(
+        name, producer, vintage, currency, target_country,
+    )
+    if cached is not None:
+        cached = dict(cached)
+        cached["cache"] = cache_kind
+        return cached
+
     data = fetch_references(
         name=name,
         producer=producer or "",
@@ -177,11 +187,16 @@ def perform_reference_lookup(
         vineyard=vineyard or "",
     )
     if data is None:
-        return {"updated": False, "error": "Grok request failed"}
+        failed = {"updated": False, "error": "Grok request failed"}
+        store_cached(
+            name, failed, producer=producer, vintage=vintage,
+            currency=currency, country=target_country, failed=True,
+        )
+        return {**failed, "cache": "miss"}
 
     values, found, details = validated_fields(data, currency)
     if not found:
-        return {
+        empty = {
             "updated": False,
             "confidence": "low",
             "message": (
@@ -189,11 +204,16 @@ def perform_reference_lookup(
             ),
             "details": details,
         }
+        store_cached(
+            name, empty, producer=producer, vintage=vintage,
+            currency=currency, country=target_country, empty=True,
+        )
+        return {**empty, "cache": "miss"}
 
     critic = values.get("critic_score")
     vivino = values.get("vivino_rating")
     price = values.get("market_price")
-    return {
+    result = {
         "updated": True,
         "confidence": max(found, key=lambda c: CONFIDENCE_RANK.get(c, 0)),
         "critic_score": critic,
@@ -203,6 +223,11 @@ def perform_reference_lookup(
         "market_price_currency": values.get("market_price_currency") or currency,
         "details": details,
     }
+    store_cached(
+        name, result, producer=producer, vintage=vintage,
+        currency=currency, country=target_country,
+    )
+    return {**result, "cache": "miss"}
 
 
 def _stored_references(wine) -> dict:

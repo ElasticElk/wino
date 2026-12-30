@@ -80,6 +80,10 @@ Existing label buttons (`Add to cellar`, `Drank this`, `Just looking`) stay Engl
 | `club.join.pick_hh` | Which cellar should {club} see? | Watter kelder moet {club} sien? |
 | `club.not_now.ok` | No problem. That link still works until {date}. | Geen probleem. Daai skakel werk tot {date}. |
 | `club.feed.opened` | {name} opened a {vintage} {wine} | {name} het 'n {vintage} {wine} oopgemaak |
+| `club.feed.opened_wine` | {name} opened a wine | {name} het 'n wyn oopgemaak |
+| `club.feed.opened_compact` | {name} opened {wine} | {name} het {wine} oopgemaak |
+| `club.vote.liked` | Liked it | Het daarvan gehou |
+| `club.vote.disliked` | Didn't like it | Het nie daarvan gehou nie |
 | `club.feed.put_back` | {name} put the {vintage} {wine} back. | {name} het die {vintage} {wine} teruggesit. |
 | `club.feed.joined` | {name} joined | {name} het aangesluit |
 | `club.muted` | Muted {name}. Opens still go to the club; you won't get pings. /club then Unmute. | {name} is stil. Oops gaan nog na die klub; jy kry nie pings nie. /club dan Unmute. |

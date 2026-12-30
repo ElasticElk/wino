@@ -110,6 +110,7 @@ def test_lookup_returns_validated_values_and_persists_nothing(db, user):
     assert Wine.objects.count() == 0
 
 
+@pytest.mark.django_db
 def test_low_confidence_and_generic_reasoning_are_dropped():
     """The shop case is held to the same standard as the cellar refresh."""
     junk = dict(GOOD, critic_score_confidence="low",
@@ -122,6 +123,7 @@ def test_low_confidence_and_generic_reasoning_are_dropped():
     assert result["market_price"] == 240.0
 
 
+@pytest.mark.django_db
 def test_nothing_found_is_reported_not_faked():
     empty = {f: None for f in ("critic_score", "vivino_rating", "market_price")}
     with patch("wine_cellar.apps.wine.references.fetch_references", return_value=empty):
@@ -130,11 +132,12 @@ def test_nothing_found_is_reported_not_faked():
     assert result["confidence"] == "low"
 
 
+@pytest.mark.django_db
 def test_grok_failure_is_reported():
     with patch("wine_cellar.apps.wine.references.fetch_references", return_value=None):
-        assert perform_reference_lookup("X") == {
-            "updated": False, "error": "Grok request failed",
-        }
+        result = perform_reference_lookup("X")
+        assert result["updated"] is False
+        assert result["error"] == "Grok request failed"
 
 
 def test_empty_name_never_reaches_grok():

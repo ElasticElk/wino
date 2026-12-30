@@ -703,3 +703,25 @@ class WineListItem(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class ReferenceLookupCache(models.Model):
+    """Public critic/Vivino/price lookup, keyed by normalised identity.
+
+    Shared across households. Stores only reference fields — never comments,
+    cellar notes, prices paid, or wine ids.
+    """
+
+    key = models.CharField(max_length=64, unique=True)
+    payload = models.JSONField(default=dict)
+    empty = models.BooleanField(default=False)
+    created = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["expires_at"], name="reflkup_expires_idx"),
+        ]
+
+    def __str__(self):
+        return self.key

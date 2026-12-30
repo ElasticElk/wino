@@ -21,8 +21,6 @@ from django.utils import timezone
 
 from wine_cellar.apps.club.copy import (
     locale_for_user,
-    note_quote,
-    opened_text,
     t,
     wine_phrase,
 )
@@ -204,16 +202,15 @@ def _event_line(event, loc) -> str:
 
         return "\U0001F4AC " + ask_line(event, loc)
     if event.kind == ClubEvent.KIND_OPENED and not event.retracted:
-        line = opened_text(
-            loc, html.escape(actor), event.vintage,
-            html.escape(event.wine_name), event.vote,
-        )
+        from wine_cellar.apps.club.opened import compact_event_line, display_fields
+
         note = visible_note(event)
-        if note:
-            if len(note) > NOTE_QUOTE_MAX:
-                note = note[: NOTE_QUOTE_MAX - 1] + "\u2026"
-            line = f"{line} {note_quote(note)}"
-        return line
+        if note and len(note) > NOTE_QUOTE_MAX:
+            note = note[: NOTE_QUOTE_MAX - 1] + "\u2026"
+        return compact_event_line(
+            loc, actor, display_fields(event),
+            vote=event.vote, note=note,
+        )
     return "\U0001F377 " + html.escape(
         wine_phrase(event.vintage, event.wine_name) if event.wine_name else actor
     )

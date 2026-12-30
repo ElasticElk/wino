@@ -1103,6 +1103,16 @@ class WineUpdateView(ScannerAPIView):
                 )
                 wine.attributes.add(attr)
 
+        display_sent = sent & {
+            "name", "producer", "vintage", "wine_type", "country",
+            "grape_variety", "region",
+        }
+        if display_sent:
+            from wine_cellar.apps.club.sync import sync_opened_events_for_wine
+
+            wine.refresh_from_db()
+            sync_opened_events_for_wine(wine)
+
         return Response(
             {
                 "id": wine.id,
@@ -1239,9 +1249,22 @@ class ReferenceLookupView(ScannerAPIView):
         }
 
         household = self.get_household(request)
+        producer = request.data.get("producer") or ""
+        from wine_cellar.apps.wine.refcache import lookup_cached
+        from wine_cellar.apps.wine.references import _currency_country_for
+
+        currency, target_country = _currency_country_for(request.user.id)
+        cached, cache_kind = lookup_cached(
+            name, producer, vintage, currency, target_country,
+        )
+        if cached is not None:
+            cached = dict(cached)
+            cached["cache"] = cache_kind
+            return Response(cached)
+
         async_result = lookup_wine_references.delay(
             name,
-            producer=(request.data.get("producer") or ""),
+            producer=producer,
             vintage=vintage,
             user_id=request.user.id,
             **hints,
