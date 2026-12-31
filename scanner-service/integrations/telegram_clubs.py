@@ -211,8 +211,6 @@ def _menu_markup() -> InlineKeyboardMarkup:
 def _wine_line(event: dict, loc: str) -> str:
     kind = event.get("kind")
     name = event.get("actor_name") or "Someone"
-    wine = event.get("wine_name") or "wine"
-    vintage = event.get("vintage") or ""
     if kind == "joined":
         return t(loc, "club.feed.joined", name=esc(name))
     if kind == "staff_note":
@@ -224,13 +222,9 @@ def _wine_line(event: dict, loc: str) -> str:
     if kind == "tasteoff":
         title = event.get("wine_name") or "Tasting"
         return f"\U0001F3C6 {esc(title)}"
-    if event.get("retracted"):
-        body = t(loc, "club.feed.put_back", name=esc(name), vintage=vintage, wine=esc(wine))
-        return " ".join(body.split())
-    body = t(loc, "club.feed.opened", name=esc(name), vintage=vintage, wine=esc(wine))
-    body = " ".join(body.split())
-    glyph = VOTE_GLYPH.get(event.get("vote") or "", "")
-    return f"{body} {glyph}".rstrip()
+    from integrations.club_opened import compact_opened_text
+
+    return compact_opened_text(loc, event)
 
 
 def _discover_row(loc, flags) -> list:

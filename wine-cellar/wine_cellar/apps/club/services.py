@@ -103,6 +103,11 @@ def visible_events(club):
 
 def serialize_event(event: ClubEvent, *, public=True) -> dict:
     created = event.created.isoformat() if event.created else None
+    from wine_cellar.apps.club.opened import display_fields
+
+    fields = (
+        display_fields(event) if event.kind == ClubEvent.KIND_OPENED else {}
+    )
     body = {
         "id": event.id,
         "kind": event.kind,
@@ -113,6 +118,10 @@ def serialize_event(event: ClubEvent, *, public=True) -> dict:
         "vote": event.vote,
         "created": created,
         "retracted": event.retracted,
+        "wine_type": fields.get("wine_type") or "",
+        "grapes": fields.get("grapes") or [],
+        "region": fields.get("region") or "",
+        "country": fields.get("country") or "",
     }
     note = visible_note(event)
     if note:

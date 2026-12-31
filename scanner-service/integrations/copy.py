@@ -124,6 +124,10 @@ MESSAGES: dict[str, dict[str, str]] = {
             "Tap the invite link again to carry on."
         ),
         "club.feed.opened": "{name} opened a {vintage} {wine}",
+        "club.feed.opened_wine": "{name} opened a wine",
+        "club.feed.opened_compact": "{name} opened {wine}",
+        "club.vote.liked": "Liked it",
+        "club.vote.disliked": "Didn't like it",
         "club.feed.put_back": "{name} put the {vintage} {wine} back.",
         "club.feed.joined": "{name} joined",
         "club.muted": (
@@ -790,6 +794,10 @@ MESSAGES: dict[str, dict[str, str]] = {
             "Tik weer op die uitnodigingskakel om aan te gaan."
         ),
         "club.feed.opened": "{name} het 'n {vintage} {wine} oopgemaak",
+        "club.feed.opened_wine": "{name} het 'n wyn oopgemaak",
+        "club.feed.opened_compact": "{name} het {wine} oopgemaak",
+        "club.vote.liked": "Het daarvan gehou",
+        "club.vote.disliked": "Het nie daarvan gehou nie",
         "club.feed.put_back": "{name} het die {vintage} {wine} teruggesit.",
         "club.feed.joined": "{name} het aangesluit",
         "club.muted": (

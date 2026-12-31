@@ -53,6 +53,8 @@ CONFIG_CACHE_PATH = os.environ.get(
 # 0 = off. A 60s poll was writing GET /api/scanner/config/ into the Django
 # access log every minute. /adduser and /removeuser still hot-update the allow
 # list; set SCANNER_CONFIG_RELOAD_SECONDS to restore a background refresh.
+# When that loop is on, set_flags (including label_fast_refs) reloads live.
+# With the default 0, toggling label_fast_refs needs a scanner restart.
 CONFIG_RELOAD_SECONDS = float(os.environ.get("SCANNER_CONFIG_RELOAD_SECONDS", "0"))
 
 
@@ -610,6 +612,7 @@ async def lifespan(app: FastAPI):
                 _make_photo_handler(grok, off, pending_store)
             )
             bot_handler.set_triage_callback(grok.triage_photo)
+            bot_handler.set_identity_callback(grok.read_label_identity)
             bot_handler.set_winelist_callback(grok.analyse_wine_list)
             bot_handler.set_identify_callback(grok.identify_wine_from_hint)
             bot_handler.set_correct_callback(grok.parse_wine_correction)

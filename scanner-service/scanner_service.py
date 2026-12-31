@@ -298,6 +298,7 @@ def main():
                 _make_photo_handler(grok, off, pending_store)
             )
             bot_handler.set_triage_callback(grok.triage_photo)
+            bot_handler.set_identity_callback(grok.read_label_identity)
             bot_handler.set_identify_callback(grok.identify_wine_from_hint)
             bot_handler.set_correct_callback(grok.parse_wine_correction)
         bot_handler.run_in_thread()

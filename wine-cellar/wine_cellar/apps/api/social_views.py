@@ -396,6 +396,7 @@ def add_event_to_list(user, event):
         vintage=event.vintage,
         source="club_feed",
         added_by=user,
+        payload={"event_id": event.id},
     )
     return item, True
 

@@ -368,7 +368,9 @@ async def test_thread_view_shows_every_comment_and_escapes():
     text = query.edit_message_text.call_args.args[0]
     for i in range(12):
         assert f"note {i} &lt;b&gt;" in text
-    assert "<b>" not in text.replace("</b>", "").replace("&lt;b&gt;", "")
+    assert "note 0 <b>" not in text
+    # Wine title is wrapped in <b>; comments stay escaped.
+    assert "<b>" in text and "</b>" in text
 
 
 def test_thread_pages_split_under_telegram_limit():
