@@ -6,6 +6,12 @@ import hashlib
 import re
 import unicodedata
 
+# Single-token farm/ward endings. Multi-word names that merely end in
+# "ridge", "estate", "hill" or "vineyards" stay wine names.
+_PLACE_COMPOUND_SUFFIXES = (
+    "kloof", "heuwel", "fontein", "vlakte", "poort", "vlei", "spruit",
+)
+
 
 def fold_identity(value) -> str:
     s = unicodedata.normalize("NFKD", str(value or ""))
@@ -25,12 +31,76 @@ def vintage_key(value):
         return int(digits.group(1)) if digits else None
 
 
-def cache_key(name, producer="", vintage=None, currency="", country="") -> str:
-    """Hash of normalised producer|name|vintage|currency|country.
+def name_looks_like_place(
+    name,
+    *,
+    producer="",
+    vineyard="",
+    region="",
+    appellation="",
+) -> bool:
+    """True when `name` is a site/farm/ward rather than a distinctive cuvée.
+
+    Uses only fields we already have — never invents a gazetteer match.
+    A name that is exactly the producer is left as a wine name. A last
+    word like ridge/estate/hill/vineyards is not enough on its own.
+    """
+    folded = fold_identity(name)
+    if not folded:
+        return False
+    if producer and folded == fold_identity(producer):
+        return False
+    for field in (vineyard, region, appellation):
+        other = fold_identity(field)
+        if other and other == folded:
+            return True
+    tokens = folded.split()
+    if len(tokens) != 1:
+        return False
+    word = tokens[0]
+    for suffix in _PLACE_COMPOUND_SUFFIXES:
+        if word.endswith(suffix) and len(word) > len(suffix) + 2:
+            return True
+    return False
+
+
+def identity_log_fields(
+    name,
+    producer="",
+    vintage=None,
+    grape="",
+    region="",
+    country="",
+) -> str:
+    """One log fragment of the identity that was searched. No secrets."""
+    return (
+        f"producer={producer or ''!r} name={name or ''!r} grape={grape or ''!r} "
+        f"vintage={vintage_key(vintage)!r} region={region or ''!r}"
+        + (f" country={country!r}" if country else "")
+    )
+
+
+def cache_key(
+    name,
+    producer="",
+    vintage=None,
+    currency="",
+    country="",
+    grape="",
+    region="",
+    vineyard="",
+    appellation="",
+    wine_country="",
+    wine_type="",
+) -> str:
+    """Hash of the fields actually used in a wine-less reference lookup.
 
     Missing vintage or producer is its own slot — a NV bottle never matches
     a dated one, and a nameless producer never matches a named estate.
-    Currency and country keep UK supermarket prices off a ZA shopper's card.
+    Grape / region / vineyard / appellation / wine country / type keep a
+    thin-identity empty result from blocking a later richer search.
+    Currency and shopper `country` keep UK supermarket prices off a ZA
+    shopper's card.
     """
     raw = "|".join((
         fold_identity(producer),
@@ -38,5 +108,11 @@ def cache_key(name, producer="", vintage=None, currency="", country="") -> str:
         str(vintage_key(vintage) or ""),
         str(currency or "").strip().upper(),
         str(country or "").strip().upper(),
+        fold_identity(grape),
+        fold_identity(region),
+        fold_identity(vineyard),
+        fold_identity(appellation),
+        str(wine_country or "").strip().upper(),
+        fold_identity(wine_type),
     ))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()

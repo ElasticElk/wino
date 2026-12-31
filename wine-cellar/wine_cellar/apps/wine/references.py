@@ -20,6 +20,7 @@ from wine_cellar.apps.wine.grok_references import (
     fetch_references,
     validate_reference_field,
 )
+from wine_cellar.apps.wine.identity import identity_log_fields
 from wine_cellar.apps.wine.models import Wine
 
 logger = logging.getLogger(__name__)
@@ -141,6 +142,18 @@ def _currency_country_for(user_id):
     return "EUR", ""
 
 
+def _cache_identity(country="", region="", appellation="", grape="", vineyard="",
+                    wine_type=""):
+    return dict(
+        grape=grape or "",
+        region=region or "",
+        vineyard=vineyard or "",
+        appellation=appellation or "",
+        wine_country=country or "",
+        wine_type=wine_type or "",
+    )
+
+
 def perform_reference_lookup(
     name,
     producer="",
@@ -151,6 +164,7 @@ def perform_reference_lookup(
     appellation="",
     grape="",
     vineyard="",
+    wine_type="",
 ) -> dict:
     """Look up references for a wine that has no row in the cellar.
 
@@ -163,11 +177,21 @@ def perform_reference_lookup(
         return {"updated": False, "error": "Name is required"}
 
     currency, target_country = _currency_country_for(user_id)
+    ident = _cache_identity(
+        country, region, appellation, grape, vineyard, wine_type,
+    )
+    logger.info(
+        "[refs] lookup %s",
+        identity_log_fields(
+            name, producer=producer, vintage=vintage,
+            grape=grape, region=region, country=country,
+        ),
+    )
 
     from wine_cellar.apps.wine.refcache import lookup_cached, store_cached
 
     cached, cache_kind = lookup_cached(
-        name, producer, vintage, currency, target_country,
+        name, producer, vintage, currency, target_country, **ident,
     )
     if cached is not None:
         cached = dict(cached)
@@ -185,12 +209,13 @@ def perform_reference_lookup(
         appellation=appellation or "",
         grape=grape or "",
         vineyard=vineyard or "",
+        wine_type=wine_type or "",
     )
     if data is None:
         failed = {"updated": False, "error": "Grok request failed"}
         store_cached(
             name, failed, producer=producer, vintage=vintage,
-            currency=currency, country=target_country, failed=True,
+            currency=currency, country=target_country, failed=True, **ident,
         )
         return {**failed, "cache": "miss"}
 
@@ -206,7 +231,7 @@ def perform_reference_lookup(
         }
         store_cached(
             name, empty, producer=producer, vintage=vintage,
-            currency=currency, country=target_country, empty=True,
+            currency=currency, country=target_country, empty=True, **ident,
         )
         return {**empty, "cache": "miss"}
 
@@ -225,7 +250,7 @@ def perform_reference_lookup(
     }
     store_cached(
         name, result, producer=producer, vintage=vintage,
-        currency=currency, country=target_country,
+        currency=currency, country=target_country, **ident,
     )
     return {**result, "cache": "miss"}
 
@@ -280,6 +305,7 @@ def perform_reference_refresh(wine_id, user_id=None, force=False) -> dict:
         appellation=wine.appellation.name if wine.appellation else "",
         grape=", ".join(g.name for g in wine.grapes.all()),
         vineyard=", ".join(v.name for v in wine.vineyard.all()),
+        wine_type=wine.wine_type or "",
     )
     if data is None:
         return {"updated": False, "error": "Grok request failed"}

@@ -12,6 +12,12 @@ import logging
 import requests
 
 from wine_cellar.apps.scanner.models import ServiceConfig
+from wine_cellar.apps.wine.identity import (
+    fold_identity,
+    identity_log_fields,
+    name_looks_like_place,
+    vintage_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +82,76 @@ def _location_phrase(country: str) -> str:
     return f" in {country}"
 
 
+_WINE_TYPE_WORDS = {
+    "RE": "red",
+    "WH": "white",
+    "RO": "rosé",
+    "SP": "sparkling",
+    "DE": "dessert",
+    "FO": "fortified",
+    "OR": "orange",
+}
+
+
+def _query_terms(name, producer, grape, vintage):
+    """Ordered search terms. Empty fields are omitted; grape is skipped if
+    it is already in the name. Never invents a field that was not read."""
+    parts = []
+    if producer:
+        parts.append(str(producer).strip())
+    if name:
+        parts.append(str(name).strip())
+    grape = str(grape or "").strip()
+    if grape:
+        already = fold_identity(" ".join(parts))
+        if fold_identity(grape) not in already:
+            parts.append(grape)
+    year = vintage_key(vintage)
+    if year:
+        parts.append(str(year))
+    return parts
+
+
+def _identity_extras(
+    name, producer, vintage, country, region, appellation, grape, vineyard,
+    wine_type="", *, place_like=False,
+):
+    extras = []
+    if place_like:
+        extras.append(f"name as read: {name} (may be a vineyard/place)")
+    else:
+        extras.append(f"wine name / cuvée: {name}")
+    if producer:
+        extras.append(f"producer: {producer}")
+    if vineyard and fold_identity(vineyard) != fold_identity(name):
+        extras.append(f"vineyard: {vineyard}")
+    if grape:
+        extras.append(f"grape: {grape}")
+    type_word = _WINE_TYPE_WORDS.get(str(wine_type or "").strip().upper(), "")
+    if type_word:
+        extras.append(f"wine type: {type_word}")
+    if appellation:
+        extras.append(f"appellation: {appellation}")
+    if region:
+        extras.append(f"region: {region}")
+    if country:
+        extras.append(f"country: {country}")
+    year = vintage_key(vintage)
+    if year:
+        extras.append(f"vintage: {year}")
+    return extras
+
+
+def _place_like_name(name, producer, vineyard, region, appellation) -> bool:
+    return name_looks_like_place(
+        name,
+        producer=producer,
+        vineyard=vineyard,
+        region=region,
+        appellation=appellation,
+    )
+
+
 def _build_prompt(
     name,
     producer,
@@ -87,36 +163,42 @@ def _build_prompt(
     vineyard,
     target_currency,
     target_country,
+    wine_type="",
+    attempt=1,
 ):
-    parts = [name]
-    if vintage:
-        parts.append(str(vintage))
-    descriptor = " ".join(parts)
-    extras = []
-    if producer:
-        extras.append(f"producer: {producer}")
-    if vineyard:
-        extras.append(f"vineyard: {vineyard}")
-    if grape:
-        extras.append(f"grape: {grape}")
-    if appellation:
-        extras.append(f"appellation: {appellation}")
-    if region:
-        extras.append(f"region: {region}")
-    if country:
-        extras.append(f"country: {country}")
+    place_like = _place_like_name(name, producer, vineyard, region, appellation)
+    terms = _query_terms(name, producer, grape, vintage)
+    descriptor = " ".join(terms) if terms else str(name)
+    extras = _identity_extras(
+        name, producer, vintage, country, region, appellation, grape, vineyard,
+        wine_type, place_like=place_like,
+    )
     extras_str = (
         "\n".join(f"  - {e}" for e in extras)
         if extras
         else "  (no further details available)"
     )
+    place_note = ""
+    if place_like:
+        place_note = (
+            f'\nIMPORTANT: "{name}" as read may be a vineyard, farm, site or '
+            "origin. Keep this name in the search together with the producer, "
+            "the grape and the vintage. Do not search the place name on its "
+            "own.\n"
+        )
+    broaden_note = ""
+    if attempt > 1:
+        broaden_note = (
+            "\nThis is a broader retry. Do not require the exact vintage. "
+            "Search producer + name + grape without requiring that vintage.\n"
+        )
     return f"""You are looking up reference data on a specific wine. Use live web search to find:
   1. The wine's Vivino page (vivino.com) — note the average rating and number of ratings.
   2. Critic reviews — search wine-critic sites and publications (Wine Spectator, Wine Advocate, Decanter, James Suckling, Vinous, Tim Atkin, Jancis Robinson, CellarTracker, Gilbert & Gaillard, Falstaff, regional press) for any score on this exact wine + vintage.
   3. UK / {target_currency} retail prices — search wine-searcher.com, The Wine Society, Berry Bros & Rudd, Lay & Wheeler, Lea & Sandeman, Majestic, Tesco, Waitrose, Sainsbury's, Ocado, and other current online listings. Take the spread of real listings and use the median; don't gravitate to premium-merchant pricing if the wine is widely sold cheaper at supermarkets/value retailers.
 
-Wine: {descriptor}
-Context:
+Search for this exact bottle: {descriptor}
+{place_note}{broaden_note}Identity (use every field that is present; never drop the producer):
 {extras_str}
 
 Step 1 — Briefly summarise what the searches actually returned. Quote real values from real pages: "Vivino: 4.1 (243 ratings)", "Tim Atkin SA Report 2022: 92pts", "The Wine Society £27.99, Lea & Sandeman £29, Majestic £24" etc. If you find data on adjacent vintages (e.g. you searched 2024 but only found 2022/2023 data), report that — adjacent vintages are usually a valid fallback.
@@ -174,13 +256,14 @@ def fetch_references(
     appellation="",
     grape="",
     vineyard="",
+    wine_type="",
     max_attempts: int = 2,
 ):
     """Call Grok and return reference data for a wine, or None on failure.
 
     Retries up to `max_attempts` times if the first attempt returns all-null
-    values — Grok's web search is non-deterministic and a retry often surfaces
-    pages the first attempt missed.
+    values. The retry broadens the query by dropping vintage, still searching
+    producer + name + grape, rather than repeating the same search.
     """
     try:
         api_key = ServiceConfig.objects.get(key="grok_api_key").value
@@ -191,19 +274,28 @@ def fetch_references(
         logger.error("Grok API key is empty")
         return None
 
-    prompt = _build_prompt(
-        name, producer, vintage, country, region, appellation, grape, vineyard,
-        target_currency, target_country,
-    )
-    payload = {
-        "model": GROK_MODEL,
-        "input": [{"role": "user", "content": prompt}],
-        "tools": [{"type": "web_search"}],
-        "temperature": 0.0,
-    }
-
     last_data = None
+    vintage_used = vintage
     for attempt in range(1, max_attempts + 1):
+        prompt = _build_prompt(
+            name, producer, vintage_used, country, region, appellation, grape,
+            vineyard, target_currency, target_country,
+            wine_type=wine_type, attempt=attempt,
+        )
+        payload = {
+            "model": GROK_MODEL,
+            "input": [{"role": "user", "content": prompt}],
+            "tools": [{"type": "web_search"}],
+            "temperature": 0.0,
+        }
+        logger.info(
+            "[refs] search attempt=%s %s",
+            attempt,
+            identity_log_fields(
+                name, producer=producer, vintage=vintage_used,
+                grape=grape, region=region, country=country,
+            ),
+        )
         try:
             resp = requests.post(
                 f"{GROK_BASE_URL}/responses",
@@ -243,12 +335,15 @@ def fetch_references(
             if attempt > 1:
                 logger.info(f"Grok references found on retry attempt {attempt}")
             return data
-        # All-null result — retry to compensate for web-search variance
+        # All-null — broaden rather than repeating the same query.
         logger.info(
             f"Grok references all-null on attempt {attempt}; retrying"
             if attempt < max_attempts
             else f"Grok references still all-null after {max_attempts} attempts"
         )
+        if attempt < max_attempts and vintage_used not in (None, "", 0, "0"):
+            logger.info("[refs] retry dropping vintage=%s", vintage_used)
+            vintage_used = None
 
     return last_data
 

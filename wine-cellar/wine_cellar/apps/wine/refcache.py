@@ -28,9 +28,30 @@ def _payload_is_partial(payload: dict) -> bool:
     )
 
 
-def lookup_cached(name, producer="", vintage=None, currency="", country=""):
+def _key_kwargs(grape="", region="", vineyard="", appellation="",
+                wine_country="", wine_type=""):
+    return dict(
+        grape=grape or "",
+        region=region or "",
+        vineyard=vineyard or "",
+        appellation=appellation or "",
+        wine_country=wine_country or "",
+        wine_type=wine_type or "",
+    )
+
+
+def lookup_cached(
+    name, producer="", vintage=None, currency="", country="",
+    grape="", region="", vineyard="", appellation="",
+    wine_country="", wine_type="",
+):
     """Return (payload, kind) where kind is hit|empty_hit, or (None, None)."""
-    key = cache_key(name, producer, vintage, currency, country)
+    key = cache_key(
+        name, producer, vintage, currency, country,
+        **_key_kwargs(
+            grape, region, vineyard, appellation, wine_country, wine_type,
+        ),
+    )
     now = timezone.now()
     row = (
         ReferenceLookupCache.objects.filter(key=key, expires_at__gt=now).first()
@@ -51,12 +72,23 @@ def store_cached(
     vintage=None,
     currency="",
     country="",
+    grape="",
+    region="",
+    vineyard="",
+    appellation="",
+    wine_country="",
+    wine_type="",
     empty=False,
     failed=False,
 ) -> None:
     from django.db import IntegrityError
 
-    key = cache_key(name, producer, vintage, currency, country)
+    key = cache_key(
+        name, producer, vintage, currency, country,
+        **_key_kwargs(
+            grape, region, vineyard, appellation, wine_country, wine_type,
+        ),
+    )
     if failed:
         ttl = FAILURE_TTL
     elif empty:

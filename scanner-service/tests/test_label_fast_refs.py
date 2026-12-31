@@ -41,6 +41,11 @@ LOOKUP = {
     "vivino_rating": 4.1,
     "market_price": 240.0,
     "market_price_currency": "ZAR",
+    "details": {
+        "critic_score": {"value": 92, "confidence": "high"},
+        "vivino_rating": {"value": 4.1, "confidence": "high"},
+        "market_price": {"value": 240.0, "confidence": "high"},
+    },
 }
 
 
