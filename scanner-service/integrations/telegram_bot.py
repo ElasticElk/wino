@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import html
+import json
 import logging
 import re
 import threading
@@ -372,6 +373,43 @@ def _cb(action: str, wine_id: int | None = None, barcode: str = "",
     if row is not None:
         parts.append(f"r:{row}")
     return _fit_callback(",".join(parts))
+
+
+def _scan_edit_key(pending_key, wine_id) -> str:
+    """Edit payload for one scan of one wine — not a global `_edit_<id>`."""
+    if pending_key:
+        return f"_edit_{pending_key}_{wine_id}"
+    return f"_edit_{wine_id}"
+
+
+def _markup_to_payload(markup):
+    """JSON-safe keyboard so a Redis CardStore can round-trip it."""
+    if markup is None:
+        return None
+    if isinstance(markup, dict):
+        return markup
+    to_dict = getattr(markup, "to_dict", None)
+    if callable(to_dict):
+        return to_dict()
+    return None
+
+
+def _markup_from_payload(payload):
+    if payload is None or payload == "":
+        return None
+    if isinstance(payload, InlineKeyboardMarkup):
+        return payload
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        return InlineKeyboardMarkup.de_json(payload, None)
+    except Exception:
+        return None
 
 
 def _fit_callback(data: str) -> str:
@@ -3694,6 +3732,7 @@ class TelegramBotHandler:
         if lookup.get("updated"):
             try:
                 api.apply_references(wine_id, lookup)
+                self._touch_label_card(message, refs_applied=True)
             except Exception as e:
                 logger.warning(
                     f"[enrich] apply_references failed for wine #{wine_id}: {e}"
@@ -3707,6 +3746,39 @@ class TelegramBotHandler:
             logger.info("[enrich] wine #%s waiting for in-flight label lookup", wine_id)
             return
         self._kick_enrich(wine_id, chat_id, api, wine_name)
+
+    def _apply_card_references(self, api, wine_id, grok_data, message=None) -> None:
+        """Write critic/Vivino/price onto a known wine from the card's lookup."""
+        if not wine_id or not grok_data:
+            return
+        if message and self._card_logged_item(message).get("refs_applied"):
+            return
+        payload = grok_data.get("reference_lookup")
+        if not isinstance(payload, dict) or not payload.get("updated"):
+            if (
+                grok_data.get("critic_score") is None
+                and grok_data.get("vivino_rating") is None
+                and grok_data.get("market_price") is None
+            ):
+                return
+            payload = {
+                "updated": True,
+                "critic_score": grok_data.get("critic_score"),
+                "vivino_rating": grok_data.get("vivino_rating"),
+                "market_price": grok_data.get("market_price"),
+                "market_price_currency": grok_data.get("market_price_currency"),
+                "confidence": grok_data.get(
+                    "reference_confidence",
+                ) or grok_data.get("confidence"),
+            }
+        try:
+            api.apply_references(wine_id, payload)
+            if message:
+                self._touch_label_card(message, refs_applied=True)
+        except Exception as e:
+            logger.warning(
+                f"[enrich] apply_references failed for wine #{wine_id}: {e}"
+            )
 
     def _currency_for(self, chat_id) -> str:
         """Return the currency for a given chat_id, defaulting to EUR."""
@@ -5514,12 +5586,14 @@ class TelegramBotHandler:
         self._label_cards[key] = entry
         return entry
 
-    def _hold_scan_prompt(self, message, kind, extra, markup) -> None:
+    def _hold_scan_prompt(self, message, kind, extra, markup, **fields) -> None:
         self._touch_label_card(
             message,
             prompt_kind=kind,
             prompt_extra=extra,
-            prompt_markup=markup,
+            prompt_markup=_markup_to_payload(markup),
+            suffix="",
+            **fields,
         )
 
     def _clear_scan_prompt(self, message) -> None:
@@ -5808,6 +5882,11 @@ class TelegramBotHandler:
                 committed=True, drunk=False, in_progress=False,
                 wine_id=wine_id,
             )
+            card = self._card_logged_item(query.message)
+            self._apply_card_references(
+                api, wine_id, (card or {}).get("grok_data") or {},
+                message=query.message,
+            )
             item_id = stock.get("item_id")
             await self._celebrate(context, query.message.chat_id, stock)
             if drawers and drawers > 0 and item_id:
@@ -5869,7 +5948,10 @@ class TelegramBotHandler:
             f"📍 <b>Where are you storing this?</b>"
         )
         markup = InlineKeyboardMarkup(keyboard)
-        self._hold_scan_prompt(query.message, "storage", extra, markup)
+        self._hold_scan_prompt(
+            query.message, "storage", extra, markup, wine_id=wine_id,
+        )
+        card = self._card_logged_item(query.message)
         await self._edit_with_scan_notes(
             query, extra, markup, card=card,
         )
@@ -6241,6 +6323,12 @@ class TelegramBotHandler:
             return
 
         api = self._get_api(query)
+
+        if action != "x" and query.message:
+            scan_card = self._card_logged_item(query.message)
+            if scan_card.get("cancelled"):
+                await _safe_edit(query, "Cancelled.", reply_markup=None)
+                return
 
         if action == "swh":
             household_id = data.get("wine_id") or int(query.data.split(":")[1])
@@ -6869,7 +6957,7 @@ class TelegramBotHandler:
             self._clear_producer_wait(str(tap_chat or ""), api, barcode=barcode)
             if barcode:
                 self._resolve_pending(api, barcode)
-            await _safe_edit(query,"Cancelled.")
+            await _safe_edit(query, "Cancelled.", reply_markup=None)
             return
 
         if action == "skip":
@@ -6929,9 +7017,13 @@ class TelegramBotHandler:
                             committed=True, drunk=False, in_progress=False,
                             wine_id=wine_id,
                         )
+                        card = self._card_logged_item(query.message)
+                        self._apply_card_references(
+                            api, wine_id, card.get("grok_data") or {},
+                            message=query.message,
+                        )
                         await self._celebrate(context, update.effective_chat.id, result)
                         item_id = result.get("item_id")
-                        card = self._card_logged_item(query.message)
                         if drawers and drawers > 0 and item_id:
                             await self._show_added_card(
                                 query, api,
@@ -6970,7 +7062,10 @@ class TelegramBotHandler:
                 keyboard.extend(_another_photo_row(barcode, pending))
                 extra = "📍 <b>Where are you storing this?</b>"
                 markup = InlineKeyboardMarkup(keyboard)
-                self._hold_scan_prompt(query.message, "storage", extra, markup)
+                self._hold_scan_prompt(
+                    query.message, "storage", extra, markup, wine_id=wine_id,
+                )
+                card = self._card_logged_item(query.message)
                 if card.get("grok_data"):
                     await self._edit_with_scan_notes(
                         query, extra, markup, card=card,
@@ -7042,9 +7137,13 @@ class TelegramBotHandler:
                         committed=True, drunk=False, in_progress=False,
                         wine_id=wine_id,
                     )
+                    card = self._card_logged_item(query.message)
+                    self._apply_card_references(
+                        api, wine_id, card.get("grok_data") or {},
+                        message=query.message,
+                    )
                     await self._celebrate(context, update.effective_chat.id, result)
                     item_id = result.get("item_id")
-                    card = self._card_logged_item(query.message)
                     if drawers and drawers > 0 and item_id:
                         await self._show_added_card(
                             query, api,
@@ -8280,13 +8379,14 @@ class TelegramBotHandler:
         # --- Confirm wine update from Grok ---
         elif action == "edc":
             wine_id = data["wine_id"]
-            edit_key = f"_edit_{wine_id}"
+            card = self._card_logged_item(query.message)
+            pending_key = data.get("barcode") or card.get("pending_key") or ""
+            edit_key = _scan_edit_key(pending_key, wine_id)
             with self._lock:
                 edit_data = dict(self.pending_store.get(edit_key, {}))
                 grok_data = edit_data.get("grok_merged")
             if not grok_data:
-                card = self._card_logged_item(query.message)
-                if card.get("committed") and card.get("wine_id") == wine_id:
+                if card.get("updated") and card.get("wine_id") == wine_id:
                     await _safe_edit(query, "Already updated.")
                 else:
                     await _safe_edit(
@@ -8318,16 +8418,23 @@ class TelegramBotHandler:
                     markup = InlineKeyboardMarkup([
                         [InlineKeyboardButton(
                             "Yes, apply those changes",
-                            callback_data=_cb("edc", wine_id=wine_id, original="all"),
+                            callback_data=_cb(
+                                "edc", wine_id=wine_id,
+                                barcode=pending_key, original="all",
+                            ),
                         )],
                         [InlineKeyboardButton(
                             "Only fill blanks",
-                            callback_data=_cb("edc", wine_id=wine_id, original="fill"),
+                            callback_data=_cb(
+                                "edc", wine_id=wine_id,
+                                barcode=pending_key, original="fill",
+                            ),
                         )],
                         [InlineKeyboardButton("❌ Cancel", callback_data=_cb("x"))],
                     ])
                     self._hold_scan_prompt(
                         query.message, "overwrite", extra, markup,
+                        wine_id=wine_id,
                     )
                     await _safe_edit(query,
                         extra,
@@ -8352,6 +8459,9 @@ class TelegramBotHandler:
                     wine_name=result.get("name") or "",
                     stock_count=result.get("stock_count"),
                     in_progress=False, updated=True,
+                )
+                self._apply_card_references(
+                    api, wine_id, grok_data, message=query.message,
                 )
                 pending_key = (
                     self._card_logged_item(query.message).get("pending_key") or ""
@@ -11066,7 +11176,7 @@ class TelegramBotHandler:
             for wine in hits:
                 wid = wine["id"]
                 if wid in add_labels:
-                    edit_key = f"_edit_{wid}"
+                    edit_key = _scan_edit_key(temp_key, wid)
                     edit_keys.append(edit_key)
                     with self._lock:
                         self.pending_store[edit_key] = {
@@ -11081,7 +11191,7 @@ class TelegramBotHandler:
                     )])
                     keyboard.append([InlineKeyboardButton(
                         update_labels[wid],
-                        callback_data=_cb("edc", wine_id=wid),
+                        callback_data=_cb("edc", wine_id=wid, barcode=temp_key),
                     )])
                 else:
                     keyboard.append([InlineKeyboardButton(
@@ -11469,12 +11579,13 @@ class TelegramBotHandler:
         pending_row = self._get_pending(api, stored) if stored else {}
         if entry.get("prompt_kind"):
             wine_id = entry.get("wine_id")
-            if wine_id and result.get("updated"):
+            if wine_id and result.get("updated") and not entry.get("refs_applied"):
                 try:
                     await loop.run_in_executor(
                         None,
                         functools.partial(api.apply_references, wine_id, result),
                     )
+                    self._touch_label_card(status_msg, refs_applied=True)
                 except Exception as e:
                     logger.warning(
                         f"[enrich] apply_references failed for wine #{wine_id}: {e}"
@@ -11499,12 +11610,13 @@ class TelegramBotHandler:
                 entry.get("wine_id"),
             )
             wine_id = entry.get("wine_id")
-            if wine_id and result.get("updated"):
+            if wine_id and result.get("updated") and not entry.get("refs_applied"):
                 try:
                     await loop.run_in_executor(
                         None,
                         functools.partial(api.apply_references, wine_id, result),
                     )
+                    self._touch_label_card(status_msg, refs_applied=True)
                     logger.info("[enrich] applied in-flight lookup to wine #%s", wine_id)
                 except Exception as e:
                     logger.warning(
@@ -11579,8 +11691,8 @@ class TelegramBotHandler:
         if kind == "wrong_wine":
             return
         extra = entry.get("prompt_extra") or ""
-        markup = entry.get("prompt_markup")
-        card = {**entry, "grok_data": grok_data}
+        markup = _markup_from_payload(entry.get("prompt_markup"))
+        card = {**entry, "grok_data": grok_data, "suffix": ""}
         text = _with_scan_notes(card, extra)
         try:
             await status_msg.edit_text(text, parse_mode="HTML", reply_markup=markup)
@@ -11596,7 +11708,9 @@ class TelegramBotHandler:
         stock = entry.get("stock_count")
         if stock not in (None, ""):
             extra += f"\n📊 In stock: {stock}"
-        text = _with_scan_notes({**entry, "grok_data": grok_data}, extra)
+        text = _with_scan_notes(
+            {**entry, "grok_data": grok_data, "suffix": ""}, extra,
+        )
         try:
             await status_msg.edit_text(text, parse_mode="HTML", reply_markup=None)
         except Exception as e:
