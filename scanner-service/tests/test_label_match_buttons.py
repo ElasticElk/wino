@@ -6,12 +6,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from integrations.telegram_bot import (
+    ADD_BOTTLE_PREFIX,
     BUTTON_TEXT_LIMIT,
     DRANK_NEW_WINE,
     MATCH_QUESTION,
     MATCH_QUESTION_UNREADABLE,
     NEW_WINE_FROM_ANALYSIS,
     TelegramBotHandler,
+    _add_bottle_button,
     _cb,
     _drank_matched_button,
     _identity_is_richer,
@@ -19,6 +21,7 @@ from integrations.telegram_bot import (
     _lookup_identity,
     _lookup_kwargs,
     _match_question_suffix,
+    _telegram_len,
     _truncate_button,
     _wine_choice_label,
 )
@@ -90,17 +93,36 @@ def test_match_button_strings_fit_and_name_the_wine():
     its = _its_existing_button(wine)
     update = _its_existing_button(wine, update=True)
     drank = _drank_matched_button(wine)
+    add = _add_bottle_button(wine)
     assert its.startswith("It's ")
     assert update.startswith("✏️ It's ")
     assert "(update details)" in update
     assert drank.startswith("🍷 Drank it (")
     assert drank.endswith(")")
+    assert add.startswith(ADD_BOTTLE_PREFIX)
     assert DRANK_NEW_WINE == "🍷 Drank it (new wine)"
     assert NEW_WINE_FROM_ANALYSIS == "🆕 No, save as new wine"
-    assert len(its) <= BUTTON_TEXT_LIMIT
-    assert len(update) <= BUTTON_TEXT_LIMIT
-    assert len(drank) <= BUTTON_TEXT_LIMIT
+    assert _telegram_len(its) <= BUTTON_TEXT_LIMIT
+    assert _telegram_len(update) <= BUTTON_TEXT_LIMIT
+    assert _telegram_len(drank) <= BUTTON_TEXT_LIMIT
+    assert _telegram_len(add) <= BUTTON_TEXT_LIMIT
+    assert "202" not in update or "2021" in update
+    assert "202" not in drank or "2021" in drank
     assert len(_truncate_button("It's ", _wine_choice_label(wine, 80))) <= BUTTON_TEXT_LIMIT
+
+
+def test_button_drops_producer_then_vintage_not_mid_token():
+    wine = {
+        "name": "Night Orchard Chenin Blanc Old Vines Reserve",
+        "producer": "Stone Creek Cellars of the Ridge",
+        "vintage": 2021,
+    }
+    update = _its_existing_button(wine, update=True)
+    drank = _drank_matched_button(wine)
+    add = _add_bottle_button(wine)
+    for text in (update, drank, add):
+        assert _telegram_len(text) <= BUTTON_TEXT_LIMIT
+        assert "202" not in text or "2021" in text
 
 
 def test_lookup_identity_keeps_producer_grape_region_country():
@@ -142,6 +164,9 @@ async def test_single_match_buttons_name_the_cellar_wine():
     buttons = _buttons(status)
     labels = [b.text for b in buttons]
     assert any(t.startswith("✏️ It's ") and "(update details)" in t for t in labels)
+    add = next(b for b in buttons if b.text.startswith(ADD_BOTTLE_PREFIX))
+    assert "w:68" in add.callback_data
+    assert "a:in," in add.callback_data
     drank = next(b for b in buttons if b.text.startswith("🍷 Drank it ("))
     assert "new wine" not in drank.text
     assert "Night Orchard" in drank.text
@@ -169,14 +194,17 @@ async def test_several_matches_drank_new_uses_the_analysed_wine():
     buttons = _buttons(status)
     labels = [b.text for b in buttons]
     assert any(t.startswith("It's ") or t.startswith("✏️ It's ") for t in labels)
+    if any("(update details)" in t for t in labels):
+        assert any(t.startswith(ADD_BOTTLE_PREFIX) for t in labels)
     drank = next(b for b in buttons if "Drank it" in b.text)
-    if drank.text == DRANK_NEW_WINE:
-        assert "a:dk," in drank.callback_data
-        assert "b:_label_" in drank.callback_data
-        assert "w:" not in drank.callback_data
-    else:
-        assert "w:" in drank.callback_data
+    assert drank.text == DRANK_NEW_WINE
+    assert "a:dk," in drank.callback_data
+    assert "b:_label_" in drank.callback_data
+    assert "w:" not in drank.callback_data
     assert NEW_WINE_FROM_ANALYSIS in labels
+    cancel = next(b for b in buttons if b.text == "❌ Cancel")
+    assert "b:_label_" in cancel.callback_data
+    assert "a:x," in cancel.callback_data
 
 
 def test_unreadable_name_match_question_tells_them_to_tap():
@@ -238,3 +266,110 @@ async def test_drank_matched_second_tap_does_not_remove_again():
     api.remove_stock.assert_called_once()
     await handler._handle_callback(update, MagicMock())
     api.remove_stock.assert_called_once()
+
+
+def _callback(handler, data, message_id=7):
+    query = AsyncMock()
+    query.data = data
+    query.message = MagicMock()
+    query.message.chat_id = 4242
+    query.message.message_id = message_id
+    query.message.chat.id = 4242
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_chat.id = 4242
+    return update, query
+
+
+@pytest.mark.asyncio
+async def test_updatable_match_offers_add_a_bottle():
+    api = MagicMock()
+    api.list_all_wines.return_value = [EXISTING]
+    api.lookup_references.return_value = {"updated": False}
+    handler = _handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    buttons = _buttons(status)
+    add = next(b for b in buttons if b.text.startswith(ADD_BOTTLE_PREFIX))
+    update = next(b for b in buttons if "(update details)" in b.text)
+    assert "Night Orchard" in add.text
+    assert "a:in," in add.callback_data
+    assert "a:edc," in update.callback_data
+    assert add.callback_data != update.callback_data
+
+
+@pytest.mark.asyncio
+async def test_update_tap_marks_card_committed_and_second_tap_says_already():
+    api = MagicMock()
+    api.list_all_wines.return_value = [EXISTING]
+    api.lookup_references.return_value = {"updated": False}
+    api.get_wine_detail.return_value = dict(EXISTING)
+    api.update_wine.return_value = dict(EXISTING)
+    handler = _handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    edit_key = "_edit_68"
+    assert edit_key in handler.pending_store
+    pending_key = next(
+        k for k in handler.pending_store if str(k).startswith("_label_")
+    )
+    handler._label_cards["4242:7"] = {
+        **dict(handler._label_cards.get("4242:7") or {}),
+        "pending_key": pending_key,
+    }
+    tap, query = _callback(handler, _cb("edc", wine_id=68))
+    await handler._handle_callback(tap, MagicMock())
+    card = handler._label_cards["4242:7"]
+    assert card.get("committed") is True
+    assert card.get("wine_id") == 68
+    assert handler.pending_store[pending_key].get("committed") is True
+    assert handler.pending_store[pending_key].get("wine_id") == 68
+    assert edit_key not in handler.pending_store
+    tap2, query2 = _callback(handler, _cb("edc", wine_id=68))
+    await handler._handle_callback(tap2, MagicMock())
+    text = query2.edit_message_text.call_args.args[0]
+    assert "Already updated" in text
+    api.apply_references = MagicMock()
+    n_before = len(status.edit_text.call_args_list)
+    await handler._enrich_label_card_async(
+        status, dict(LABEL), api, None,
+        result={
+            "updated": True, "critic_score": 90, "vivino_rating": 4.0,
+        },
+    )
+    await _drain()
+    later_labels = []
+    for call in status.edit_text.call_args_list[n_before:]:
+        markup = (call.kwargs or {}).get("reply_markup")
+        if markup is None:
+            continue
+        later_labels.extend(
+            b.text for row in markup.inline_keyboard for b in row
+        )
+    assert not any("save as new wine" in t for t in later_labels)
+    assert not any("(update details)" in t for t in later_labels)
+    api.apply_references.assert_called()
+    assert api.apply_references.call_args.args[0] == 68
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_the_pending_scan():
+    api = MagicMock()
+    api.list_all_wines.return_value = [EXISTING]
+    api.lookup_references.return_value = {"updated": False}
+    handler = _handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    cancel = next(b for b in _buttons(status) if b.text == "❌ Cancel")
+    assert "b:_label_" in cancel.callback_data
+    pending_before = [
+        k for k in handler.pending_store if str(k).startswith("_label_")
+    ]
+    assert pending_before
+    tap, query = _callback(handler, cancel.callback_data)
+    await handler._handle_callback(tap, MagicMock())
+    assert "Cancelled" in query.edit_message_text.call_args.args[0]
+    assert pending_before[0] not in handler.pending_store

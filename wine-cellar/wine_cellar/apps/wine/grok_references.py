@@ -118,10 +118,7 @@ def _identity_extras(
 ):
     extras = []
     if place_like:
-        extras.append(
-            f"vineyard / origin (not the wine name): {name}"
-        )
-        extras.append("wine name / cuvée: (none read — the title is a place or site)")
+        extras.append(f"name as read: {name} (may be a vineyard/place)")
     else:
         extras.append(f"wine name / cuvée: {name}")
     if producer:
@@ -184,25 +181,17 @@ def _build_prompt(
     place_note = ""
     if place_like:
         place_note = (
-            f'\nIMPORTANT: "{name}" is a vineyard, farm, site or origin — not a '
-            "distinctive wine cuvée. Search for the producer together with this "
-            "place, the grape and the vintage. Do not search the place name on "
-            "its own.\n"
+            f'\nIMPORTANT: "{name}" as read may be a vineyard, farm, site or '
+            "origin. Keep this name in the search together with the producer, "
+            "the grape and the vintage. Do not search the place name on its "
+            "own.\n"
         )
     broaden_note = ""
     if attempt > 1:
         broaden_note = (
             "\nThis is a broader retry. Do not require the exact vintage. "
+            "Search producer + name + grape without requiring that vintage.\n"
         )
-        if place_like and producer and grape:
-            broaden_note += (
-                f'Search "{producer} {grape}" and treat "{name}" as the '
-                "vineyard/origin, not the wine title.\n"
-            )
-        else:
-            broaden_note += (
-                "Search producer + name + grape without requiring that vintage.\n"
-            )
     return f"""You are looking up reference data on a specific wine. Use live web search to find:
   1. The wine's Vivino page (vivino.com) — note the average rating and number of ratings.
   2. Critic reviews — search wine-critic sites and publications (Wine Spectator, Wine Advocate, Decanter, James Suckling, Vinous, Tim Atkin, Jancis Robinson, CellarTracker, Gilbert & Gaillard, Falstaff, regional press) for any score on this exact wine + vintage.
@@ -273,8 +262,8 @@ def fetch_references(
     """Call Grok and return reference data for a wine, or None on failure.
 
     Retries up to `max_attempts` times if the first attempt returns all-null
-    values. The retry broadens the query (drops vintage, or producer + grape
-    when the name is a place) rather than repeating the same search.
+    values. The retry broadens the query by dropping vintage, still searching
+    producer + name + grape, rather than repeating the same search.
     """
     try:
         api_key = ServiceConfig.objects.get(key="grok_api_key").value

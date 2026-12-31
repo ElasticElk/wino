@@ -22,14 +22,23 @@ from wine_cellar.apps.wine.references import perform_reference_lookup
 
 
 def test_place_like_name_is_a_site_not_a_cuvee():
-    assert name_looks_like_place("Hillside Ridge")
-    assert name_looks_like_place("Old Quarry Farm")
     assert name_looks_like_place("Silvervlei")
+    assert name_looks_like_place("Quarryheuwel", producer="Stone Creek")
     assert name_looks_like_place(
         "Swartland", region="Swartland", producer="Stone Creek",
     )
+    assert name_looks_like_place(
+        "Hillside Ridge", vineyard="Hillside Ridge", producer="Stone Creek",
+    )
+    assert not name_looks_like_place("Cedar Ridge")
+    assert not name_looks_like_place("Meadow Estate")
+    assert not name_looks_like_place("Stone Mountain Vineyards")
+    assert not name_looks_like_place("Cedar Hill")
+    assert not name_looks_like_place("Old Quarry Farm")
+    assert not name_looks_like_place("Hillside Ridge")
     assert not name_looks_like_place("Old Vine Chenin", producer="Stone Creek")
     assert not name_looks_like_place("Night Orchard", producer="Stone Creek")
+    assert not name_looks_like_place("Quarryheuwel", producer="Quarryheuwel")
     assert not name_looks_like_place("Stone Creek", producer="Stone Creek")
 
 
@@ -44,7 +53,7 @@ def test_query_puts_producer_before_a_place_name():
 def test_place_name_prompt_says_origin_not_cuvee():
     prompt = _build_prompt(
         "Hillside Ridge", "Stone Creek", 2021, "ZA", "Swartland", "",
-        "Shiraz", "", "ZAR", "ZA", wine_type="RE",
+        "Shiraz", "Hillside Ridge", "ZAR", "ZA", wine_type="RE",
     )
     assert (
         "Search for this exact bottle: Stone Creek Hillside Ridge Shiraz 2021"
@@ -52,8 +61,8 @@ def test_place_name_prompt_says_origin_not_cuvee():
     )
     assert "producer: Stone Creek" in prompt
     assert "grape: Shiraz" in prompt
-    assert "vineyard / origin (not the wine name): Hillside Ridge" in prompt
-    assert "not a distinctive wine cuvée" in prompt
+    assert "name as read: Hillside Ridge (may be a vineyard/place)" in prompt
+    assert "none read" not in prompt
     assert "Do not search the place name on its own" in prompt
     assert "wine type: red" in prompt
 
@@ -68,20 +77,21 @@ def test_distinctive_name_still_includes_producer_in_the_search_line():
     assert "not a distinctive wine cuvée" not in prompt
 
 
-def test_retry_prompt_drops_vintage_and_broadens():
+def test_retry_prompt_drops_vintage_and_keeps_the_name():
     first = _build_prompt(
         "Hillside Ridge", "Stone Creek", 2021, "ZA", "", "",
-        "Shiraz", "", "ZAR", "ZA", attempt=1,
+        "Shiraz", "Hillside Ridge", "ZAR", "ZA", attempt=1,
     )
     second = _build_prompt(
         "Hillside Ridge", "Stone Creek", None, "ZA", "", "",
-        "Shiraz", "", "ZAR", "ZA", attempt=2,
+        "Shiraz", "Hillside Ridge", "ZAR", "ZA", attempt=2,
     )
     assert "2021" in first
     assert "2021" not in second
     assert "broader retry" in second
-    assert "Stone Creek Shiraz" in second
-    assert "vineyard/origin" in second
+    assert "Stone Creek Hillside Ridge Shiraz" in second
+    assert "Hillside Ridge" in second
+    assert 'Search "Stone Creek Shiraz"' not in second
 
 
 @pytest.mark.django_db
@@ -226,6 +236,7 @@ def test_fetch_retry_rebuilds_prompt_without_vintage():
     )
     assert "2021" not in prompts[1].split("Identity", 1)[0]
     assert "broader retry" in prompts[1]
+    assert "Hillside Ridge" in prompts[1]
 
 
 @pytest.mark.django_db

@@ -232,6 +232,53 @@ async def test_all_null_quick_lookup_redoes_when_analysis_adds_grape():
 
 
 @pytest.mark.asyncio
+async def test_committed_all_null_redoes_with_richer_live_identity():
+    api = MagicMock()
+    api.household_id = 1
+    api.lookup_references.return_value = {
+        "updated": True, "critic_score": 90, "vivino_rating": 4.1,
+    }
+    api.apply_references.return_value = {"updated": True}
+    handler = TelegramBotHandler(
+        bot_token="t", chat_ids=["1"], wine_cellar_api=api, pending_store={},
+    )
+    status = AsyncMock()
+    status.chat_id = 1
+    status.message_id = 9
+    thin = {
+        "name": "Hillside Ridge", "producer": "Stone Creek", "vintage": 2021,
+    }
+    live = {
+        "type": "label", **thin, "grape_variety": "Shiraz", "region": "Swartland",
+        "country": "ZA",
+    }
+    handler._label_cards["1:9"] = {
+        "committed": True, "wine_id": 5, "pending_key": "_label_1",
+        "grok_data": live, "item_id": 11, "wine_name": "Hillside Ridge",
+        "drunk": False, "stock_count": 1,
+    }
+    handler.pending_store["_label_1"] = {
+        "grok_merged": live, "committed": True, "wine_id": 5,
+        "household_id": 1, "barcode": "_label_1", "time": time.time(),
+    }
+    done = asyncio.get_event_loop().create_future()
+    done.set_result({"updated": False})
+    await handler._attach_or_apply_lookup(
+        status, live, api, "", None, "_label_1",
+        done, thin, {"t0": 0.0},
+    )
+    tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    if tasks:
+        await asyncio.gather(*tasks)
+    assert api.lookup_references.called
+    kwargs = api.lookup_references.call_args.kwargs
+    assert kwargs.get("grape") == "Shiraz"
+    assert kwargs.get("region") == "Swartland"
+    api.apply_references.assert_called()
+    assert api.apply_references.call_args.args[0] == 5
+
+
+@pytest.mark.asyncio
 async def test_identity_preview_is_read_only():
     handler = TelegramBotHandler(
         bot_token="t", chat_ids=["1"], wine_cellar_api=MagicMock(), pending_store={},

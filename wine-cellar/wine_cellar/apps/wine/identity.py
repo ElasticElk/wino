@@ -6,16 +6,8 @@ import hashlib
 import re
 import unicodedata
 
-# Last-token place/site words. Short geographic stems ("berg", "kop") are
-# not listed — too many estate names end that way. Compound Afrikaans
-# farm/ward endings are matched separately.
-_PLACE_TOKENS = frozenset({
-    "kloof", "heuwel", "fontein", "vlakte", "poort", "vlei", "spruit",
-    "hoek", "valley", "hill", "hills", "ridge", "creek", "river", "farm",
-    "estate", "vineyard", "vineyards", "ranch", "plateau", "dale", "glen",
-    "cote", "clos", "site", "ward", "mountain", "mount", "peak", "grove",
-    "meadow", "park", "garden", "gardens",
-})
+# Single-token farm/ward endings. Multi-word names that merely end in
+# "ridge", "estate", "hill" or "vineyards" stay wine names.
 _PLACE_COMPOUND_SUFFIXES = (
     "kloof", "heuwel", "fontein", "vlakte", "poort", "vlei", "spruit",
 )
@@ -50,7 +42,8 @@ def name_looks_like_place(
     """True when `name` is a site/farm/ward rather than a distinctive cuvée.
 
     Uses only fields we already have — never invents a gazetteer match.
-    A name that is exactly the producer is left as a wine name.
+    A name that is exactly the producer is left as a wine name. A last
+    word like ridge/estate/hill/vineyards is not enough on its own.
     """
     folded = fold_identity(name)
     if not folded:
@@ -62,13 +55,12 @@ def name_looks_like_place(
         if other and other == folded:
             return True
     tokens = folded.split()
-    if tokens[-1] in _PLACE_TOKENS:
-        return True
-    if len(tokens) == 1:
-        word = tokens[0]
-        for suffix in _PLACE_COMPOUND_SUFFIXES:
-            if word.endswith(suffix) and len(word) > len(suffix) + 2:
-                return True
+    if len(tokens) != 1:
+        return False
+    word = tokens[0]
+    for suffix in _PLACE_COMPOUND_SUFFIXES:
+        if word.endswith(suffix) and len(word) > len(suffix) + 2:
+            return True
     return False
 
 

@@ -109,6 +109,7 @@ MATCH_QUESTION_UNREADABLE = (
     "We couldn't read the name. Already in your cellar? Tap it if so."
 )
 NEW_WINE_FROM_ANALYSIS = "\U0001f195 No, save as new wine"
+ADD_BOTTLE_PREFIX = "\U0001F4E5 Add a bottle of "
 BUTTON_TEXT_LIMIT = 64
 DRANK_ONE_LABEL = "\U0001F377 Drank one"
 JUST_REMOVE_LABEL = "\u2796 Just remove"
@@ -1925,41 +1926,86 @@ def wines_to_link(query: dict, wines: list[dict], limit: int = 3) -> list[dict]:
     return find_existing_wines(query, barcode_less, limit=limit)
 
 
+def _telegram_len(text: str) -> int:
+    """Telegram counts UTF-16 code units, not Python characters."""
+    return len(str(text or "").encode("utf-16-le")) // 2
+
+
+def _clip_tokens(text: str, limit: int) -> str:
+    """Fit `text` into `limit` Telegram units without cutting mid-token."""
+    text = str(text or "").strip()
+    if _telegram_len(text) <= limit:
+        return text
+    ellipsis = "\u2026"
+    budget = max(1, limit - _telegram_len(ellipsis))
+    kept = []
+    for tok in text.split():
+        trial = " ".join(kept + [tok]) if kept else tok
+        if _telegram_len(trial) > budget:
+            break
+        kept.append(tok)
+    if kept:
+        return " ".join(kept) + ellipsis
+    cut = text
+    while cut and _telegram_len(cut + ellipsis) > limit:
+        cut = cut[:-1]
+    return (cut.rstrip() + ellipsis) if cut else ellipsis
+
+
 def _wine_choice_label(wine: dict, limit: int = 50) -> str:
-    name = str(wine.get("name") or "that wine")
-    producer = str(wine.get("producer") or "")
-    vintage = str(wine.get("vintage") or "")
-    tail = " · ".join(part for part in (producer, vintage) if part)
+    name = str(wine.get("name") or "that wine").strip() or "that wine"
+    producer = str(wine.get("producer") or "").strip()
+    vintage = str(wine.get("vintage") or "").strip()
+    tail = " · ".join(p for p in (producer, vintage) if p)
     if not tail:
-        return name[:limit]
-    if len(name) + 3 + len(tail) <= limit:
+        return _clip_tokens(name, limit)
+    extra = 3 + _telegram_len(tail)
+    if _telegram_len(name) + extra <= limit:
         return f"{name} · {tail}"
-    room = max(8, limit - len(tail) - 3)
-    return f"{name[:room].rstrip()} · {tail}"[:limit]
+    room = max(8, limit - extra)
+    return f"{_clip_tokens(name, room)} · {tail}"
 
 
 def _truncate_button(prefix: str, label: str, suffix: str = "",
                      limit: int = BUTTON_TEXT_LIMIT) -> str:
     """Fit a labelled button into Telegram's visible-text budget."""
-    room = limit - len(prefix) - len(suffix)
-    text = str(label or "that wine")
+    room = limit - _telegram_len(prefix) - _telegram_len(suffix)
     if room < 8:
         room = 8
-    if len(text) > room:
-        text = text[: max(0, room - 1)].rstrip() + "\u2026"
+    text = _clip_tokens(str(label or "that wine"), room)
     return f"{prefix}{text}{suffix}"
 
 
+def _fit_labelled_wine(prefix: str, wine: dict, suffix: str = "",
+                       limit: int = BUTTON_TEXT_LIMIT) -> str:
+    """prefix + name, dropping producer then vintage before cutting tokens."""
+    name = str(wine.get("name") or "that wine").strip() or "that wine"
+    producer = str(wine.get("producer") or "").strip()
+    vintage = str(wine.get("vintage") or "").strip()
+    room = max(8, limit - _telegram_len(prefix) - _telegram_len(suffix))
+    for parts in (
+        [name, producer, vintage],
+        [name, vintage],
+        [name],
+    ):
+        label = " · ".join(p for p in parts if p)
+        if _telegram_len(label) <= room:
+            return f"{prefix}{label}{suffix}"
+    return f"{prefix}{_clip_tokens(name, room)}{suffix}"
+
+
 def _its_existing_button(wine: dict, *, update: bool = False) -> str:
-    label = _wine_choice_label(wine, limit=40)
     if update:
-        return _truncate_button("\u270f\ufe0f It's ", label, " (update details)")
-    return _truncate_button("It's ", label)
+        return _fit_labelled_wine("\u270f\ufe0f It's ", wine, " (update details)")
+    return _fit_labelled_wine("It's ", wine)
+
+
+def _add_bottle_button(wine: dict) -> str:
+    return _fit_labelled_wine(ADD_BOTTLE_PREFIX, wine)
 
 
 def _drank_matched_button(wine: dict) -> str:
-    label = _wine_choice_label(wine, limit=40)
-    return _truncate_button("\U0001F377 Drank it (", label, ")")
+    return _fit_labelled_wine("\U0001F377 Drank it (", wine, ")")
 
 
 def _match_question_suffix(grok_data: dict, hits: list, existing=None) -> str:
@@ -8154,7 +8200,7 @@ class TelegramBotHandler:
                 edit_data = dict(self.pending_store.get(edit_key, {}))
                 grok_data = edit_data.get("grok_merged")
             if not grok_data:
-                await _safe_edit(query,"Error: no extracted data found.")
+                await _safe_edit(query, "Already updated.")
                 return
             try:
                 current = {}
@@ -8203,6 +8249,16 @@ class TelegramBotHandler:
 
                 with self._lock:
                     self.pending_store.pop(edit_key, None)
+                self._touch_label_card(
+                    query.message, committed=True, wine_id=wine_id,
+                    wine_name=result.get("name") or "",
+                    in_progress=False,
+                )
+                pending_key = (
+                    self._card_logged_item(query.message).get("pending_key") or ""
+                )
+                if pending_key:
+                    self._commit_pending(api, pending_key, wine_id)
                 return_to = edit_data.get("return_to")
                 if return_to in ("dh", "dn"):
                     from integrations.copy import t as copy_t
@@ -10714,6 +10770,21 @@ class TelegramBotHandler:
             if committed and match_live:
                 timings["identity_match"] = "yes" if match_analysis else "committed"
                 self._log_label_timing(timings)
+                if (
+                    not (result or {}).get("updated")
+                    and _identity_is_richer(live, lookup_identity)
+                    and _needs_references(live)
+                    and hasattr(api, "lookup_references")
+                ):
+                    logger.info(
+                        "[label-refs] redo committed with richer identity %s",
+                        _identity_log(live),
+                    )
+                    self._kick_label_refs(
+                        status_msg, dict(live), api, suffix, markup,
+                        pending_key=pending_key,
+                    )
+                    return
                 await self._enrich_label_card_async(
                     status_msg, dict(live), api, markup, result=result,
                 )
@@ -10877,12 +10948,19 @@ class TelegramBotHandler:
                             "time": time.time(),
                             "photo_data": photo_data,
                         }
-                keyboard.append([InlineKeyboardButton(
-                    _its_existing_button(wine, update=can_update),
-                    callback_data=_cb(
-                        "edc" if can_update else "in", wine_id=wine["id"],
-                    ),
-                )])
+                    keyboard.append([InlineKeyboardButton(
+                        _add_bottle_button(wine),
+                        callback_data=_cb("in", wine_id=wine["id"]),
+                    )])
+                    keyboard.append([InlineKeyboardButton(
+                        _its_existing_button(wine, update=True),
+                        callback_data=_cb("edc", wine_id=wine["id"]),
+                    )])
+                else:
+                    keyboard.append([InlineKeyboardButton(
+                        _its_existing_button(wine),
+                        callback_data=_cb("in", wine_id=wine["id"]),
+                    )])
             drink_id = existing["id"] if existing else (
                 hits[0]["id"] if len(hits) == 1 else None
             )
@@ -10906,7 +10984,9 @@ class TelegramBotHandler:
             keyboard.append([InlineKeyboardButton(
                 "That's the wrong wine", callback_data=_cb("wr", barcode=temp_key),
             )])
-            keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data=_cb("x"))])
+            keyboard.append([InlineKeyboardButton(
+                "❌ Cancel", callback_data=_cb("x", barcode=temp_key),
+            )])
         else:
             if _is_classification_name(grok_data.get("name")):
                 suffix = "\n\nWe couldn't read the name."
@@ -11015,12 +11095,12 @@ class TelegramBotHandler:
             hits = []
         if hits:
             if _is_classification_name(grok_data.get("name")):
-                suffix += f"\n\n{MATCH_QUESTION_UNREADABLE}"
+                suffix += "\n\nWe couldn't read the name, is this one of these?"
             elif len(hits) == 1:
                 name = html.escape(str(hits[0].get("name") or "that wine"), quote=False)
-                suffix += f"\n\n{MATCH_QUESTION} This looks like <b>{name}</b>."
+                suffix += f"\n\nIs this <b>{name}</b>?"
             else:
-                suffix += f"\n\n{MATCH_QUESTION}"
+                suffix += "\n\nIs this one of these?"
             keyboard = list(_is_this_keyboard(barcode, hits).inline_keyboard)
             keyboard.append([InlineKeyboardButton(
                 "That's the wrong wine", callback_data=_cb("wr", barcode=barcode),
