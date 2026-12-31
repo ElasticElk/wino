@@ -1245,7 +1245,10 @@ class ReferenceLookupView(ScannerAPIView):
 
         hints = {
             field: (request.data.get(field) or "")
-            for field in ("country", "region", "appellation", "grape", "vineyard")
+            for field in (
+                "country", "region", "appellation", "grape", "vineyard",
+                "wine_type",
+            )
         }
 
         household = self.get_household(request)
@@ -1256,6 +1259,12 @@ class ReferenceLookupView(ScannerAPIView):
         currency, target_country = _currency_country_for(request.user.id)
         cached, cache_kind = lookup_cached(
             name, producer, vintage, currency, target_country,
+            grape=hints["grape"],
+            region=hints["region"],
+            vineyard=hints["vineyard"],
+            appellation=hints["appellation"],
+            wine_country=hints["country"],
+            wine_type=hints["wine_type"],
         )
         if cached is not None:
             cached = dict(cached)

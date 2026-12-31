@@ -10,7 +10,6 @@ import pytest
 from integrations.card_store import CardStore
 from integrations.telegram_bot import (
     ADD_TO_CELLAR,
-    DRANK_THIS_LABEL,
     TelegramBotHandler,
     _cb,
     _parse_cb,
@@ -250,16 +249,16 @@ def test_insert_fix_details_on_matched_hit_keyboard():
     from telegram import InlineKeyboardButton
 
     keyboard = [
-        [InlineKeyboardButton("✏️ Update Old Vine Chenin", callback_data="a:edc,w:68")],
-        [InlineKeyboardButton("🍷 Drank this", callback_data="a:dx,w:68")],
-        [InlineKeyboardButton("🆕 No, it's a different wine", callback_data="a:grok")],
+        [InlineKeyboardButton("✏️ It's Old Vine Chenin (update details)", callback_data="a:edc,w:68")],
+        [InlineKeyboardButton("🍷 Drank it (Old Vine Chenin)", callback_data="a:dx,w:68")],
+        [InlineKeyboardButton("🆕 No, save as new wine", callback_data="a:grok")],
         [InlineKeyboardButton("That's the wrong wine", callback_data="a:wr")],
     ]
     out = insert_fix_details(keyboard, barcode="_label_1")
     labels = [row[0].text for row in out]
-    assert labels[1] == "🍷 Drank this"
+    assert labels[1] == "🍷 Drank it (Old Vine Chenin)"
     assert labels[2] == FIX_DETAILS
-    assert "different wine" in labels[3]
+    assert "save as new wine" in labels[3]
     parsed = _parse_cb(out[2][0].callback_data)
     assert parsed == {"action": "fx", "barcode": "_label_1"}
 
@@ -974,8 +973,8 @@ async def test_matched_label_card_has_fix_details_on_the_scan_not_the_hit():
     markup = status.edit_text.call_args.kwargs["reply_markup"]
     labels = _labels(markup)
     assert FIX_DETAILS in labels
-    assert any(t.startswith("✏️ Update") for t in labels)
-    assert DRANK_THIS_LABEL in labels
+    assert any("It's" in t and "update details" in t for t in labels)
+    assert any(t.startswith("🍷 Drank it") for t in labels)
     fix = next(
         b for row in markup.inline_keyboard for b in row if b.text == FIX_DETAILS
     )
@@ -1048,7 +1047,7 @@ async def test_matched_scan_fix_does_not_patch_the_hit_and_unmatches():
     assert "Jar From Dirt" in body
     assert ADD_TO_CELLAR in labels
     assert FIX_DETAILS in labels
-    assert not any(t.startswith("✏️ Update") for t in labels)
+    assert not any("update details" in t for t in labels)
     assert "already in your cellar" not in body
 
     grok_tap, grok_q = _tap(_cb("grok", barcode=pending_key), message_id=11)
@@ -1088,12 +1087,12 @@ async def test_matched_scan_field_fix_still_matches_same_wine():
     api.create_wine.assert_not_called()
     body = st.edit_text.call_args.args[0]
     labels = _labels(st.edit_text.call_args.kwargs.get("reply_markup"))
-    assert "already in your cellar" in body or any(t.startswith("✏️ Update") for t in labels)
+    assert "Already in your cellar" in body or any("update details" in t for t in labels)
     assert ADD_TO_CELLAR not in labels
     assert FIX_DETAILS in labels
-    assert DRANK_THIS_LABEL in labels
+    assert any(t.startswith("🍷 Drank it") for t in labels)
     drank = next(b for row in st.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
-                 for b in row if b.text == DRANK_THIS_LABEL)
+                 for b in row if b.text.startswith("🍷 Drank it"))
     assert "w:68" in drank.callback_data
 
 
@@ -1131,7 +1130,7 @@ async def test_matched_barcode_scan_fix_unmatches_and_keeps_ean():
     labels = _labels(st.edit_text.call_args.kwargs.get("reply_markup"))
     assert ADD_TO_CELLAR in labels
     assert FIX_DETAILS in labels
-    assert not any("Yes, link" in t or t.startswith("✏️ Update") for t in labels)
+    assert not any("Yes, link" in t or "update details" in t for t in labels)
 
     grok_tap, grok_q = _tap(_cb("grok", barcode=ean), message_id=11)
     grok_q.message = MagicMock()
@@ -1163,7 +1162,7 @@ async def test_matched_scan_cancel_restores_hit_card_without_patching():
     labels = _labels(cancel_q.edit_message_text.call_args.kwargs.get("reply_markup"))
     assert "Old Vine Chenin" in body
     assert FIX_DETAILS in labels
-    assert any(t.startswith("✏️ Update") for t in labels) or DRANK_THIS_LABEL in labels
+    assert any("update details" in t or t.startswith("🍷 Drank it") for t in labels)
 
 
 @pytest.mark.asyncio

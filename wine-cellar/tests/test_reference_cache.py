@@ -57,6 +57,16 @@ def test_fold_and_cache_key_are_strict_on_missing_fields():
     assert cache_key("Old Vine Chenin", "", 2020, "ZAR", "ZA") != a
     assert cache_key("Old Vine Chenin", "Bosman", 2020, "GBP", "ZA") != a
     assert cache_key("Old Vine Chenin", "Bosman", 2020, "ZAR", "GB") != a
+    thin = cache_key(
+        "Hillside Ridge", "Stone Creek", 2021, "ZAR", "ZA", grape="",
+    )
+    rich = cache_key(
+        "Hillside Ridge", "Stone Creek", 2021, "ZAR", "ZA", grape="Shiraz",
+    )
+    assert thin != rich
+    assert cache_key(
+        "Hillside Ridge", "Stone Creek", 2021, "ZAR", "ZA", region="Swartland",
+    ) != thin
 
 
 @pytest.mark.django_db

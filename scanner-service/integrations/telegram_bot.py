@@ -103,6 +103,13 @@ PHOTO_TRIAGE_FAILED = (
     "a closer, brighter shot of the label usually works."
 )
 DRANK_THIS_LABEL = "\U0001F377 Drank this"
+DRANK_NEW_WINE = "\U0001F377 Drank it (new wine)"
+MATCH_QUESTION = "Already in your cellar? Tap it if so."
+MATCH_QUESTION_UNREADABLE = (
+    "We couldn't read the name. Already in your cellar? Tap it if so."
+)
+NEW_WINE_FROM_ANALYSIS = "\U0001f195 No, save as new wine"
+BUTTON_TEXT_LIMIT = 64
 DRANK_ONE_LABEL = "\U0001F377 Drank one"
 JUST_REMOVE_LABEL = "\u2796 Just remove"
 WINE_SITE_LINK = "Open in Whiney Wino"
@@ -1929,6 +1936,99 @@ def _wine_choice_label(wine: dict, limit: int = 50) -> str:
         return f"{name} · {tail}"
     room = max(8, limit - len(tail) - 3)
     return f"{name[:room].rstrip()} · {tail}"[:limit]
+
+
+def _truncate_button(prefix: str, label: str, suffix: str = "",
+                     limit: int = BUTTON_TEXT_LIMIT) -> str:
+    """Fit a labelled button into Telegram's visible-text budget."""
+    room = limit - len(prefix) - len(suffix)
+    text = str(label or "that wine")
+    if room < 8:
+        room = 8
+    if len(text) > room:
+        text = text[: max(0, room - 1)].rstrip() + "\u2026"
+    return f"{prefix}{text}{suffix}"
+
+
+def _its_existing_button(wine: dict, *, update: bool = False) -> str:
+    label = _wine_choice_label(wine, limit=40)
+    if update:
+        return _truncate_button("\u270f\ufe0f It's ", label, " (update details)")
+    return _truncate_button("It's ", label)
+
+
+def _drank_matched_button(wine: dict) -> str:
+    label = _wine_choice_label(wine, limit=40)
+    return _truncate_button("\U0001F377 Drank it (", label, ")")
+
+
+def _match_question_suffix(grok_data: dict, hits: list, existing=None) -> str:
+    if _is_classification_name(grok_data.get("name")):
+        return f"\n\n{MATCH_QUESTION_UNREADABLE}"
+    if len(hits) == 1 and existing:
+        name = html.escape(str(existing.get("name") or "that wine"), quote=False)
+        stock = existing.get("stock_count", 0)
+        return (
+            f"\n\n{MATCH_QUESTION}\n"
+            f"This looks like <b>{name}</b> ({stock}x)."
+        )
+    return f"\n\n{MATCH_QUESTION}"
+
+
+def _lookup_identity(data: dict | None) -> dict:
+    """Fields the ratings search is allowed to use. Empty stays empty."""
+    data = data or {}
+    grape = data.get("grape_variety") or data.get("grape") or ""
+    return {
+        "name": data.get("name"),
+        "producer": data.get("producer") or "",
+        "vintage": data.get("vintage"),
+        "country": data.get("country") or "",
+        "region": data.get("region") or "",
+        "appellation": data.get("appellation") or "",
+        "grape_variety": grape,
+        "vineyard": data.get("vineyard") or "",
+        "wine_type": data.get("wine_type") or "",
+        "type": data.get("type") or "label",
+    }
+
+
+def _lookup_kwargs(ident: dict) -> dict:
+    ident = ident or {}
+    grape = ident.get("grape_variety") or ident.get("grape") or ""
+    return {
+        "country": ident.get("country") or "",
+        "region": ident.get("region") or "",
+        "appellation": ident.get("appellation") or "",
+        "grape": grape,
+        "vineyard": ident.get("vineyard") or "",
+        "wine_type": ident.get("wine_type") or "",
+    }
+
+
+def _identity_log(ident: dict | None) -> str:
+    ident = ident or {}
+    grape = ident.get("grape_variety") or ident.get("grape") or ""
+    return (
+        f"producer={ident.get('producer') or ''!r} "
+        f"name={ident.get('name') or ''!r} "
+        f"grape={grape or ''!r} "
+        f"vintage={ident.get('vintage')!r} "
+        f"region={ident.get('region') or ''!r}"
+    )
+
+
+def _identity_is_richer(full, thin) -> bool:
+    """True when analysis filled a field the earlier identity left blank."""
+    a = _lookup_identity(full)
+    b = _lookup_identity(thin)
+    for key in (
+        "producer", "grape_variety", "region", "country",
+        "appellation", "vineyard", "wine_type",
+    ):
+        if str(a.get(key) or "").strip() and not str(b.get(key) or "").strip():
+            return True
+    return False
 
 
 def _place_bit(wine: dict) -> str:
@@ -6251,11 +6351,21 @@ class TelegramBotHandler:
                 else:
                     wine_id = hits[0]["id"]
             if action != "dk" and wine_id:
+                card = self._card_logged_item(query.message)
+                if card.get("item_id") and card.get("drunk"):
+                    await self._reshow_drank(query, card)
+                    return
+                if not self._claim_card(query.message):
+                    await self._tap_busy(query)
+                    return
                 reason = "removed" if data.get("original") == "rm" else "drank"
-                await self._drink_existing(
-                    query, api, context, wine_id, storage_name=storage_name,
-                    reason=reason,
-                )
+                try:
+                    await self._drink_existing(
+                        query, api, context, wine_id, storage_name=storage_name,
+                        reason=reason,
+                    )
+                finally:
+                    self._release_card(query.message)
                 return
 
         if action in ("rd", "rj"):
@@ -10453,20 +10563,18 @@ class TelegramBotHandler:
     async def _lookup_refs_job(self, api, identity: dict, timings: dict) -> dict:
         loop = asyncio.get_running_loop()
         t1 = time.monotonic()
-        name = str(identity.get("name") or "").strip()
+        ident = _lookup_identity(identity)
+        name = str(ident.get("name") or "").strip()
+        logger.info("[label-refs] search %s", _identity_log(ident))
         try:
             result = await loop.run_in_executor(
                 None,
                 functools.partial(
                     api.lookup_references,
                     name,
-                    identity.get("producer") or "",
-                    identity.get("vintage"),
-                    country=identity.get("country") or "",
-                    region=identity.get("region") or "",
-                    appellation=identity.get("appellation") or "",
-                    grape=identity.get("grape_variety") or "",
-                    vineyard=identity.get("vineyard") or "",
+                    ident.get("producer") or "",
+                    ident.get("vintage"),
+                    **_lookup_kwargs(ident),
                 ),
             )
         except Exception as e:
@@ -10511,17 +10619,7 @@ class TelegramBotHandler:
             nonlocal lookup_task, lookup_identity
             if lookup_task is not None or not can_lookup(data):
                 return
-            lookup_identity = {
-                "name": data.get("name"),
-                "producer": data.get("producer") or "",
-                "vintage": data.get("vintage"),
-                "country": data.get("country") or "",
-                "region": data.get("region") or "",
-                "appellation": data.get("appellation") or "",
-                "grape_variety": data.get("grape_variety") or "",
-                "vineyard": data.get("vineyard") or "",
-                "type": data.get("type") or "label",
-            }
+            lookup_identity = _lookup_identity(data)
             lookup_task = asyncio.create_task(
                 self._lookup_refs_job(api, lookup_identity, timings),
             )
@@ -10634,6 +10732,21 @@ class TelegramBotHandler:
                         status_msg, card_data, api, markup,
                         result={"updated": False},
                     )
+                return
+            if (
+                not (result or {}).get("updated")
+                and _identity_is_richer(card_data, lookup_identity)
+                and _needs_references(card_data)
+                and hasattr(api, "lookup_references")
+            ):
+                logger.info(
+                    "[label-refs] redo with richer identity %s",
+                    _identity_log(card_data),
+                )
+                self._kick_label_refs(
+                    status_msg, card_data, api, suffix, markup,
+                    pending_key=pending_key,
+                )
                 return
             await self._enrich_label_card_async(
                 status_msg, card_data, api, markup, result=result,
@@ -10752,18 +10865,10 @@ class TelegramBotHandler:
         if hits:
             if existing:
                 _merge_stored_references(grok_data, existing)
-            if _is_classification_name(grok_data.get("name")):
-                suffix = "\n\nWe couldn't read the name, is this one of these?"
-            elif len(hits) == 1 and existing:
-                suffix = (
-                    f"\n🍷 This looks like <b>{html.escape(str(existing.get('name') or 'that wine'), quote=False)}</b>"
-                    f" already in your cellar ({existing.get('stock_count', 0)}x)."
-                )
-            else:
-                suffix = "\n\nIs this one of these?"
+            suffix = _match_question_suffix(grok_data, hits, existing)
             for wine in hits:
-                label = _wine_choice_label(wine)
-                if _can_update_wine(grok_data, wine):
+                can_update = _can_update_wine(grok_data, wine)
+                if can_update:
                     edit_key = f"_edit_{wine['id']}"
                     with self._lock:
                         self.pending_store[edit_key] = {
@@ -10772,29 +10877,30 @@ class TelegramBotHandler:
                             "time": time.time(),
                             "photo_data": photo_data,
                         }
-                    keyboard.append([InlineKeyboardButton(
-                        f"✏️ Update {label}",
-                        callback_data=_cb("edc", wine_id=wine["id"]),
-                    )])
-                else:
-                    keyboard.append([InlineKeyboardButton(
-                        label, callback_data=_cb("in", wine_id=wine["id"]),
-                    )])
+                keyboard.append([InlineKeyboardButton(
+                    _its_existing_button(wine, update=can_update),
+                    callback_data=_cb(
+                        "edc" if can_update else "in", wine_id=wine["id"],
+                    ),
+                )])
             drink_id = existing["id"] if existing else (
                 hits[0]["id"] if len(hits) == 1 else None
             )
             if drink_id:
+                drunk_wine = next(
+                    (w for w in hits if w.get("id") == drink_id), {"id": drink_id},
+                )
                 keyboard.append([InlineKeyboardButton(
-                    DRANK_THIS_LABEL,
+                    _drank_matched_button(drunk_wine),
                     callback_data=_cb("dx", wine_id=drink_id),
                 )])
             else:
                 keyboard.append([InlineKeyboardButton(
-                    DRANK_THIS_LABEL,
-                    callback_data=_cb("dx", barcode=temp_key),
+                    DRANK_NEW_WINE,
+                    callback_data=_cb("dk", barcode=temp_key),
                 )])
             keyboard.append([InlineKeyboardButton(
-                "🆕 No, it's a different wine",
+                NEW_WINE_FROM_ANALYSIS,
                 callback_data=_cb("grok", barcode=temp_key, original="new"),
             )])
             keyboard.append([InlineKeyboardButton(
@@ -10909,12 +11015,12 @@ class TelegramBotHandler:
             hits = []
         if hits:
             if _is_classification_name(grok_data.get("name")):
-                suffix += "\n\nWe couldn't read the name, is this one of these?"
+                suffix += f"\n\n{MATCH_QUESTION_UNREADABLE}"
             elif len(hits) == 1:
                 name = html.escape(str(hits[0].get("name") or "that wine"), quote=False)
-                suffix += f"\n\nIs this <b>{name}</b>?"
+                suffix += f"\n\n{MATCH_QUESTION} This looks like <b>{name}</b>."
             else:
-                suffix += "\n\nIs this one of these?"
+                suffix += f"\n\n{MATCH_QUESTION}"
             keyboard = list(_is_this_keyboard(barcode, hits).inline_keyboard)
             keyboard.append([InlineKeyboardButton(
                 "That's the wrong wine", callback_data=_cb("wr", barcode=barcode),
@@ -11045,25 +11151,23 @@ class TelegramBotHandler:
         """
         key = self._card_key(status_msg)
         loop = asyncio.get_running_loop()
-        name = str(grok_data.get("name") or "").strip()
+        ident = _lookup_identity(grok_data)
+        name = str(ident.get("name") or "").strip()
         try:
             if result is not None:
                 pass
             elif not name:
                 result = {"updated": False}
             else:
+                logger.info("[label-refs] search %s", _identity_log(ident))
                 result = await loop.run_in_executor(
                     None,
                     functools.partial(
                         api.lookup_references,
                         name,
-                        grok_data.get("producer") or "",
-                        grok_data.get("vintage"),
-                        country=grok_data.get("country") or "",
-                        region=grok_data.get("region") or "",
-                        appellation=grok_data.get("appellation") or "",
-                        grape=grok_data.get("grape_variety") or "",
-                        vineyard=grok_data.get("vineyard") or "",
+                        ident.get("producer") or "",
+                        ident.get("vintage"),
+                        **_lookup_kwargs(ident),
                     ),
                 )
         except Exception as e:
@@ -11078,7 +11182,7 @@ class TelegramBotHandler:
             grok_data["reference_confidence"] = result.get("confidence", "")
             grok_data["reference_lookup"] = result
         else:
-            logger.info(f"[label-refs] nothing usable for {grok_data.get('name', '?')!r}")
+            logger.info("[label-refs] nothing usable for %s", _identity_log(ident))
 
         # Re-render without the pending note either way, so the card doesn't
         # sit there promising numbers that are never coming. A typed producer

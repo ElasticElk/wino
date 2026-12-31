@@ -221,8 +221,20 @@ def lookup_wine_references(
     outruns a request by minutes. Used by the bot when a label photo matches
     nothing you own — standing in a shop is when the rating matters most.
     """
+    from wine_cellar.apps.wine.identity import identity_log_fields
     from wine_cellar.apps.wine.references import perform_reference_lookup
 
+    logger.info(
+        "[refs] task %s",
+        identity_log_fields(
+            name,
+            producer=producer,
+            vintage=vintage,
+            grape=hints.get("grape") or "",
+            region=hints.get("region") or "",
+            country=hints.get("country") or "",
+        ),
+    )
     return perform_reference_lookup(
         name, producer=producer, vintage=vintage, user_id=user_id, **hints
     )

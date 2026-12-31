@@ -1315,7 +1315,7 @@ async def test_label_on_unknown_barcode_asks_to_link_barcode_less_wine():
     }
     await handler._show_barcode_label_confirm(status_msg, grok, "8410591003359", api)
     text = status_msg.edit_text.call_args.args[0]
-    assert "Is this" in text
+    assert "Already in your cellar" in text
     assert "Contino Reserva 2021" in text
     labels = [
         b.text
@@ -2575,9 +2575,9 @@ async def test_shop_label_does_not_offer_update_for_appellation_neighbours():
     labels = [b.text for b in buttons]
     assert not any("Calamin" in t for t in labels)
     assert not any("St-Saphorin" in t or "Saphorin" in t for t in labels)
-    assert any(t.startswith("✏️ Update") and "Union Vinicole Cully" in t for t in labels)
+    assert any("It's" in t and "update details" in t and "Union Vinicole Cully" in t for t in labels)
     assert any("2025" in t for t in labels)
-    update_btn = next(b for b in buttons if b.text.startswith("✏️ Update"))
+    update_btn = next(b for b in buttons if "update details" in b.text)
     assert "w:109" in update_btn.callback_data
     assert not any("w:52" in b.callback_data for b in buttons)
     assert not any("w:105" in b.callback_data for b in buttons)
@@ -2621,13 +2621,13 @@ async def test_existing_wine_card_offers_drank_this():
         for row in status.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
         for b in row
     ]
-    assert any(t.startswith("✏️ Update") for t in labels)
-    assert DRANK_THIS_LABEL in labels
+    assert any("It's" in t and "update details" in t for t in labels)
+    assert any(t.startswith("🍷 Drank it") for t in labels)
     drank = next(
         b
         for row in status.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
         for b in row
-        if b.text == DRANK_THIS_LABEL
+        if b.text.startswith("🍷 Drank it")
     )
     assert "a:dx," in drank.callback_data
     assert "w:68" in drank.callback_data
@@ -2649,13 +2649,13 @@ async def test_match_card_offers_drank_this():
     await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
     await _drain()
     text = status.edit_text.call_args.args[0]
-    assert "Is this one of these" in text or "already in your cellar" in text
+    assert "Already in your cellar" in text
     labels = [
         b.text
         for row in status.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
         for b in row
     ]
-    assert DRANK_THIS_LABEL in labels
+    assert any(t.startswith("🍷 Drank it") for t in labels)
 
 
 @pytest.mark.asyncio

@@ -110,7 +110,7 @@ def insert_fix_details(keyboard, barcode: str = "", wine_id=None):
     wrong_at = None
     for i, existing in enumerate(keyboard):
         text = (existing[0].text if existing else "") or ""
-        if "Drank this" in text:
+        if "Drank this" in text or "Drank it" in text:
             drank_at = i
         if "wrong wine" in text.lower():
             wrong_at = i

@@ -161,6 +161,77 @@ async def test_mismatch_with_empty_lookup_still_searches_the_real_wine():
 
 
 @pytest.mark.asyncio
+async def test_quick_identity_missing_producer_redoes_with_analysis():
+    api = MagicMock()
+    api.lookup_references.return_value = {
+        "updated": True, "critic_score": 88, "vivino_rating": 4.0,
+    }
+    api.list_all_wines.return_value = []
+    handler = TelegramBotHandler(
+        bot_token="t", chat_ids=["1"], wine_cellar_api=api, pending_store={},
+    )
+    status = AsyncMock()
+    status.chat_id = 1
+    status.message_id = 9
+    analysis = {
+        "type": "label", "name": "Hillside Ridge", "producer": "Stone Creek",
+        "vintage": 2021, "grape_variety": "Shiraz", "region": "Swartland",
+        "country": "ZA",
+    }
+    done = asyncio.get_event_loop().create_future()
+    done.set_result({"updated": False})
+    await handler._attach_or_apply_lookup(
+        status, analysis, api, "", None, "_label_1",
+        done, {"name": "Hillside Ridge", "producer": "", "vintage": 2021},
+        {"t0": 0.0},
+    )
+    tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    if tasks:
+        await asyncio.gather(*tasks)
+    assert api.lookup_references.called
+    args, kwargs = api.lookup_references.call_args
+    assert args[0] == "Hillside Ridge"
+    assert args[1] == "Stone Creek"
+    assert kwargs.get("grape") == "Shiraz"
+    assert kwargs.get("region") == "Swartland"
+
+
+@pytest.mark.asyncio
+async def test_all_null_quick_lookup_redoes_when_analysis_adds_grape():
+    api = MagicMock()
+    api.lookup_references.return_value = {
+        "updated": True, "critic_score": 90, "vivino_rating": 4.1,
+    }
+    api.list_all_wines.return_value = []
+    handler = TelegramBotHandler(
+        bot_token="t", chat_ids=["1"], wine_cellar_api=api, pending_store={},
+    )
+    status = AsyncMock()
+    status.chat_id = 1
+    status.message_id = 9
+    thin = {
+        "name": "Hillside Ridge", "producer": "Stone Creek", "vintage": 2021,
+    }
+    analysis = {
+        "type": "label", **thin, "grape_variety": "Shiraz", "region": "Swartland",
+        "country": "ZA",
+    }
+    done = asyncio.get_event_loop().create_future()
+    done.set_result({"updated": False})
+    await handler._attach_or_apply_lookup(
+        status, analysis, api, "", None, "_label_1",
+        done, thin, {"t0": 0.0},
+    )
+    tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    if tasks:
+        await asyncio.gather(*tasks)
+    assert api.lookup_references.called
+    kwargs = api.lookup_references.call_args.kwargs
+    assert kwargs.get("grape") == "Shiraz"
+    assert kwargs.get("region") == "Swartland"
+
+
+@pytest.mark.asyncio
 async def test_identity_preview_is_read_only():
     handler = TelegramBotHandler(
         bot_token="t", chat_ids=["1"], wine_cellar_api=MagicMock(), pending_store={},

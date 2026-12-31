@@ -30,3 +30,5 @@ def test_every_label_prompt_uses_the_approved_description_style():
     assert "tasting notes" in identity.lower() or "Do not add tasting notes" in identity
     assert "critic_score" not in identity
     assert '"name"' in identity and '"producer"' in identity
+    assert '"grape_variety"' in identity and '"region"' in identity
+    assert "maker's name is visible" in identity

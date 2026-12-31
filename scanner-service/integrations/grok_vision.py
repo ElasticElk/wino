@@ -590,11 +590,11 @@ Return ONLY the JSON object."""
 
 
 def build_identity_prompt() -> str:
-    """Tiny vision prompt: type plus name, producer, vintage. Nothing else."""
+    """Cheap vision prompt: type plus the identity fields the ratings search needs."""
     return f"""Look at this photo. Return ONLY a JSON object, no markdown.
 
 If it is a wine label or bottle:
-{{"type": "label", "name": "Cuvée in title case", "producer": "Winery in title case or null", "vintage": 2021}}
+{{"type": "label", "name": "Cuvée in title case", "producer": "Winery in title case or null", "vintage": 2021, "grape_variety": "Primary grape or null", "region": "Region, ward or farm printed on the label or null", "country": "Two-letter ISO or null", "wine_type": "RE/WH/RO/SP/DE/FO/OR or null"}}
 
 If it is a barcode (black and white bars with numbers):
 {{"type": "barcode", "barcode": "the numeric EAN/UPC digits"}}
@@ -606,7 +606,8 @@ Otherwise:
 {{"type": "other"}}
 
 {NAME_STYLE}
-Vintage is the four-digit year on the label, or null. Use null for producer if you cannot read one. Do not add tasting notes, scores or other fields."""
+Producer is the estate, cellar or person who made the wine — read it even when the largest word on the label is a place, vineyard, ward or farm. If the cuvée is only a place or site, still fill producer, grape_variety, region and vintage from the rest of the label. Never leave producer null when a maker's name is visible.
+Vintage is the four-digit year on the label, or null. Do not add tasting notes, scores or other fields."""
 
 
 CURRENCY_SYMBOL_CODES = {"\u00a3": "GBP", "$": "USD", "\u20ac": "EUR", "R": "ZAR",
@@ -798,7 +799,7 @@ class GrokVisionAPI:
 
     def read_label_identity(self, photo_bytes: bytes, target_currency: str = "USD",
                             target_country: str = "") -> dict | None:
-        """Quick type + name/producer/vintage. Currency args unused; same shape as triage."""
+        """Quick type + identity (name, producer, vintage, grape, region, country)."""
         b64_image = base64.b64encode(photo_bytes).decode("utf-8")
         payload = {
             "model": GROK_MODEL,
@@ -812,7 +813,7 @@ class GrokVisionAPI:
                     {"type": "text", "text": build_identity_prompt()},
                 ],
             }],
-            "max_tokens": 160,
+            "max_tokens": 220,
             "temperature": 0.0,
         }
         try:
