@@ -288,6 +288,10 @@ async def test_add_to_cellar_mid_lookup_does_not_restore_add_buttons():
     api.list_all_wines.return_value = []
     api.lookup_references.return_value = {
         "updated": True, "critic_score": 92, "vivino_rating": 4.1,
+        "details": {
+            "critic_score": {"value": 92, "confidence": "high"},
+            "vivino_rating": {"value": 4.1, "confidence": "high"},
+        },
     }
     handler = _handler(api)
     status_msg = _status_msg()

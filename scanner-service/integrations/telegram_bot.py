@@ -382,6 +382,17 @@ def _scan_edit_key(pending_key, wine_id) -> str:
     return f"_edit_{wine_id}"
 
 
+def _writable_lookup(grok_data) -> dict | None:
+    """A finished live search Django can persist — nested `details` required."""
+    payload = (grok_data or {}).get("reference_lookup")
+    if not isinstance(payload, dict) or not payload.get("updated"):
+        return None
+    details = payload.get("details")
+    if not isinstance(details, dict) or not details:
+        return None
+    return payload
+
+
 def _markup_to_payload(markup):
     """JSON-safe keyboard so a Redis CardStore can round-trip it."""
     if markup is None:
@@ -3731,7 +3742,9 @@ class TelegramBotHandler:
         lookup = (merged or {}).get("reference_lookup") or {}
         if lookup.get("updated"):
             card = self._card_logged_item(message) if message else {}
-            if card.get("prompt_kind") in ("storage", "overwrite"):
+            # Hold only while overwrite confirm is still open — the wine
+            # already exists for Add / storage, so write now.
+            if card.get("prompt_kind") == "overwrite":
                 self._touch_label_card(message, wine_id=wine_id)
                 return
             if self._apply_card_references(api, wine_id, merged, message=message):
@@ -3752,8 +3765,8 @@ class TelegramBotHandler:
             return False
         if message and self._card_logged_item(message).get("refs_applied"):
             return True
-        payload = grok_data.get("reference_lookup")
-        if not isinstance(payload, dict) or not payload.get("updated"):
+        payload = _writable_lookup(grok_data)
+        if not payload:
             return False
         try:
             written = api.apply_references(wine_id, payload)
@@ -3767,6 +3780,22 @@ class TelegramBotHandler:
         if message:
             self._touch_label_card(message, refs_applied=True)
         return True
+
+    def _apply_message_refs(self, api, wine_id, message) -> bool:
+        grok = (self._card_logged_item(message) or {}).get("grok_data") or {}
+        return self._apply_card_references(
+            api, wine_id, grok, message=message,
+        )
+
+    def _apply_lookup_or_retry(self, api, wine_id, grok_data, message, chat_id) -> bool:
+        """Write a finished lookup, or kick a refresh if persist raises."""
+        if self._apply_card_references(api, wine_id, grok_data, message=message):
+            return True
+        if wine_id and _writable_lookup(grok_data):
+            self._kick_enrich(
+                wine_id, chat_id, api, (grok_data or {}).get("name", ""),
+            )
+        return False
 
     def _currency_for(self, chat_id) -> str:
         """Return the currency for a given chat_id, defaulting to EUR."""
@@ -5686,8 +5715,20 @@ class TelegramBotHandler:
         card = dict(
             card if card is not None else self._card_logged_item(query.message) or {},
         )
-        if card.get("prompt_kind"):
+        if (
+            card.get("prompt_kind")
+            or card.get("committed")
+            or card.get("item_id")
+            or card.get("drunk")
+            or card.get("updated")
+            or card.get("wine_id")
+        ):
             card["suffix"] = ""
+        else:
+            suffix = card.get("suffix") or ""
+            for frag in (MATCH_QUESTION, MATCH_QUESTION_UNREADABLE, PRODUCER_HINT):
+                suffix = suffix.replace(frag, "")
+            card["suffix"] = suffix
         await _safe_edit(
             query,
             _with_scan_notes(card, extra, pending_refs=pending_refs),
@@ -5721,6 +5762,7 @@ class TelegramBotHandler:
         self, query, api, *, name, stock, wine_id, storage="", drawer=None,
         drawer_markup=None, ask_drawer: bool = False, card: dict | None = None,
     ):
+        self._apply_message_refs(api, wine_id, query.message)
         card = card if card is not None else self._card_logged_item(query.message)
         extra = self._added_status_extra(
             query, name=name, stock=stock, storage=storage, drawer=drawer, card=card,
@@ -5769,6 +5811,7 @@ class TelegramBotHandler:
     ):
         locale = locale or self._empty_locale(query)
         from integrations.copy import t as copy_t
+        self._apply_message_refs(api, wine_id, query.message)
         card = self._card_logged_item(query.message)
         if card.get("grok_data"):
             extra = copy_t(locale, "chat.scan.drank", stock=stock)
@@ -5861,6 +5904,7 @@ class TelegramBotHandler:
                     query.message, guard=True, wine_id=wine_id,
                     wine_name=stock.get("wine_name") or name, in_progress=False,
                 )
+                self._apply_message_refs(api, wine_id, query.message)
                 await _safe_edit(
                     query,
                     f"Already added <b>{stock.get('wine_name') or name}</b> a moment ago."
@@ -5957,6 +6001,7 @@ class TelegramBotHandler:
             query.message, "storage", extra, markup, wine_id=wine_id,
         )
         card = self._card_logged_item(query.message)
+        self._apply_message_refs(api, wine_id, query.message)
         await self._edit_with_scan_notes(
             query, extra, markup, card=card,
         )
@@ -6744,6 +6789,7 @@ class TelegramBotHandler:
                         query.message, guard=True, in_progress=False,
                         wine_id=wine_id, wine_name=name,
                     )
+                    self._apply_message_refs(api, wine_id, query.message)
                     await _safe_edit(query,
                         f"Already logged <b>{name or 'that wine'}</b> a moment ago."
                         "\n\nLog another bottle?",
@@ -6836,6 +6882,7 @@ class TelegramBotHandler:
                     drunk=drank, in_progress=False, guard=False,
                     logged_another=True, wine_id=wine_id,
                 )
+                self._apply_message_refs(api, wine_id, query.message)
                 if drank:
                     await self._show_drank_card(
                         query, api, name=name,
@@ -6868,6 +6915,8 @@ class TelegramBotHandler:
         if action == "ok":
             wine_id = data.get("wine_id")
             item_id = data.get("item_id")
+            if wine_id:
+                self._apply_message_refs(api, wine_id, query.message)
             name = "that wine"
             stock = 0
             if wine_id:
@@ -7005,6 +7054,7 @@ class TelegramBotHandler:
                             query.message, guard=True, wine_id=wine_id,
                             wine_name=result.get("wine_name"), in_progress=False,
                         )
+                        self._apply_message_refs(api, wine_id, query.message)
                         await _safe_edit(query,
                             f"Already added <b>{result.get('wine_name') or 'that wine'}</b>"
                             " a moment ago.\n\nAdd another bottle?",
@@ -7073,6 +7123,7 @@ class TelegramBotHandler:
                     query.message, "storage", extra, markup, wine_id=wine_id,
                 )
                 card = self._card_logged_item(query.message)
+                self._apply_message_refs(api, wine_id, query.message)
                 if card.get("grok_data"):
                     await self._edit_with_scan_notes(
                         query, extra, markup, card=card,
@@ -7124,6 +7175,7 @@ class TelegramBotHandler:
                         query.message, guard=True, wine_id=wine_id,
                         wine_name=result.get("wine_name"), in_progress=False,
                     )
+                    self._apply_message_refs(api, wine_id, query.message)
                     await _safe_edit(query,
                         f"Already added <b>{result.get('wine_name') or 'that wine'}</b>"
                         " a moment ago.\n\nAdd another bottle?",
@@ -8387,12 +8439,16 @@ class TelegramBotHandler:
         elif action == "edc":
             wine_id = data["wine_id"]
             card = self._card_logged_item(query.message)
-            pending_key = data.get("barcode") or card.get("pending_key") or ""
+            cb_barcode = data.get("barcode") or ""
+            pending_key = cb_barcode or card.get("pending_key") or ""
             edit_key = _scan_edit_key(pending_key, wine_id)
             with self._lock:
                 edit_data = dict(self.pending_store.get(edit_key, {}))
                 grok_data = edit_data.get("grok_merged")
-                if not grok_data:
+                # Pre-PR cards used `_edit_<wine_id>` and buttons without a
+                # `_label_N` key. Current cards always send `_label_N` and
+                # must not steal a leftover fridge-photo edit.
+                if not grok_data and not str(cb_barcode).startswith("_label_"):
                     legacy_key = f"_edit_{wine_id}"
                     legacy = dict(self.pending_store.get(legacy_key, {}))
                     if (
@@ -9448,6 +9504,7 @@ class TelegramBotHandler:
             wine_id=wine_id,
         )
         api = self._get_api(query)
+        self._apply_message_refs(api, wine_id, query.message)
         if drunk:
             await self._show_drank_card(
                 query, api, name=name, stock=stock, item_id=item_id, wine_id=wine_id,
@@ -11596,6 +11653,19 @@ class TelegramBotHandler:
         keep_card = entry.get("looking") or entry.get("listed")
         pending_row = self._get_pending(api, stored) if stored else {}
         if entry.get("prompt_kind"):
+            wine_id = entry.get("wine_id")
+            if (
+                entry.get("prompt_kind") == "storage"
+                and wine_id
+                and result.get("updated")
+                and not entry.get("refs_applied")
+            ):
+                if self._apply_lookup_or_retry(
+                    api, wine_id, grok_data, status_msg, status_msg.chat_id,
+                ):
+                    logger.info(
+                        "[enrich] applied in-flight lookup to wine #%s", wine_id,
+                    )
             await self._paint_held_prompt(status_msg, grok_data, entry)
             return
         acted = (
@@ -11617,14 +11687,10 @@ class TelegramBotHandler:
             )
             wine_id = entry.get("wine_id")
             if wine_id and result.get("updated") and not entry.get("refs_applied"):
-                if self._apply_card_references(
-                    api, wine_id, grok_data, message=status_msg,
+                if self._apply_lookup_or_retry(
+                    api, wine_id, grok_data, status_msg, status_msg.chat_id,
                 ):
                     logger.info("[enrich] applied in-flight lookup to wine #%s", wine_id)
-                elif not (grok_data.get("reference_lookup") or {}).get("updated"):
-                    self._kick_enrich(
-                        wine_id, status_msg.chat_id, api, grok_data.get("name", ""),
-                    )
             if entry.get("updated") and not entry.get("in_progress"):
                 await self._paint_updated_card(status_msg, grok_data, entry)
                 return
@@ -11745,7 +11811,7 @@ class TelegramBotHandler:
             if markup is None or entry.get("item_id"):
                 markup = self._committed_card_markup(api, entry, drank=False)
         text = _with_scan_notes(
-            {**entry, "grok_data": grok_data}, extra,
+            {**entry, "grok_data": grok_data, "suffix": ""}, extra,
         )
         try:
             await status_msg.edit_text(text, parse_mode="HTML", reply_markup=markup)

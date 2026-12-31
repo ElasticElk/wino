@@ -237,6 +237,10 @@ async def test_committed_all_null_redoes_with_richer_live_identity():
     api.household_id = 1
     api.lookup_references.return_value = {
         "updated": True, "critic_score": 90, "vivino_rating": 4.1,
+        "details": {
+            "critic_score": {"value": 90, "confidence": "high"},
+            "vivino_rating": {"value": 4.1, "confidence": "high"},
+        },
     }
     api.apply_references.return_value = {"updated": True}
     handler = TelegramBotHandler(
