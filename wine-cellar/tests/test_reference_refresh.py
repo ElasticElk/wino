@@ -215,6 +215,25 @@ def test_apply_404s_for_another_household(client, db, django_user_model, wine):
     assert wine.vivino_rating is None
 
 
+@pytest.mark.django_db
+def test_apply_rejects_payload_with_no_qualified_details(client, user, wine):
+    _auth(client, user)
+    response = client.post(
+        reverse("api-wine-apply-references", kwargs={"pk": wine.pk}),
+        data={
+            "updated": True,
+            "details": {
+                "vivino_rating": {"value": 4.2, "confidence": "low"},
+            },
+        },
+        content_type="application/json",
+    )
+    assert response.status_code == 200
+    assert response.json()["updated"] is False
+    wine.refresh_from_db()
+    assert wine.vivino_rating is None
+
+
 def test_recent_references_skip_another_search(wine):
     from datetime import timedelta
 

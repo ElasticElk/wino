@@ -1392,3 +1392,304 @@ async def test_duplicate_tap_after_add_drops_question_fragments():
     assert MATCH_QUESTION not in shown
     assert "Who makes this?" not in shown
     assert "This looks like" not in shown
+
+
+def _other_cellar():
+    return {
+        "id": 70, "name": "Night Orchard Chenin", "producer": "Stone Creek",
+        "vintage": 2020, "stock_count": 1, "barcode": "",
+        "items": [{"storage": "Cellar", "item_id": 8}],
+    }
+
+
+def _add_api(wines=None):
+    api = MagicMock()
+    api.list_all_wines.return_value = list(wines or [EXISTING])
+    api.lookup_references.return_value = {"updated": False}
+    api.get_wine_detail.side_effect = lambda wid, *a, **k: next(
+        (dict(w) for w in api.list_all_wines.return_value if w["id"] == wid),
+        dict(EXISTING),
+    )
+    api.list_storages.return_value = [
+        {"id": 1, "name": "Fridge", "bottles": 2, "drawers": 0},
+    ]
+    api.add_stock.return_value = {
+        "wine_name": "Night Orchard Chenin", "stock_count": 3, "item_id": 9,
+    }
+    api.update_wine.return_value = dict(EXISTING)
+    api.apply_references.return_value = {
+        "updated": True, "critic_score": 93, "vivino_rating": 4.4,
+    }
+    api.refresh_references.return_value = {"updated": False}
+    api.remove_stock.return_value = {
+        "wine_name": "Night Orchard Chenin", "stock_count": 2, "item_id": 9,
+    }
+    api.restore_stock.return_value = {
+        "wine_name": "Night Orchard Chenin", "stock_count": 2, "item_id": 9,
+    }
+    return api
+
+
+@pytest.mark.asyncio
+async def test_legacy_overwrite_confirm_keeps_edit_wine_id_buttons():
+    cellar = {**EXISTING, "name": "Night Orchard"}
+    api = MagicMock()
+    api.get_wine_detail.return_value = dict(cellar)
+    api.update_wine.return_value = dict(cellar)
+    handler = _handler(api)
+    handler.pending_store["_edit_68"] = {
+        "wine_id": 68,
+        "grok_merged": dict(LABEL),
+        "time": 0,
+    }
+    handler._label_cards["4242:7"] = {}
+    tap, query = _callback(handler, _cb("edc", wine_id=68))
+    await handler._handle_callback(tap, MagicMock())
+    yes = next(
+        b for b in (
+            btn
+            for row in query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+            for btn in row
+        )
+        if "Yes, apply" in b.text
+    )
+    fill = next(
+        b for b in (
+            btn
+            for row in query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+            for btn in row
+        )
+        if "Only fill" in b.text
+    )
+    assert "b:_label_" not in yes.callback_data
+    assert "b:_label_" not in fill.callback_data
+    assert "o:all" in yes.callback_data
+    tap2, query2 = _callback(handler, yes.callback_data)
+    await handler._handle_callback(tap2, MagicMock())
+    api.update_wine.assert_called()
+    shown = query2.edit_message_text.call_args.args[0]
+    assert "expired" not in shown.lower()
+    assert handler._label_cards["4242:7"].get("scan_edit_key") == "_edit_68" or (
+        handler._label_cards["4242:7"].get("updated") is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_current_overwrite_confirm_keeps_label_key():
+    cellar = {**EXISTING, "name": "Night Orchard"}
+    api = _add_api([cellar])
+    handler = _handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    update = next(b for b in _buttons(status) if "(update details)" in b.text)
+    tap, query = _callback(handler, update.callback_data)
+    await handler._handle_callback(tap, MagicMock())
+    markup = query.edit_message_text.call_args.kwargs.get("reply_markup")
+    yes = next(
+        b
+        for row in markup.inline_keyboard
+        for b in row
+        if "Yes, apply" in b.text
+    )
+    assert "b:_label_" in yes.callback_data
+    tap2, query2 = _callback(handler, yes.callback_data)
+    await handler._handle_callback(tap2, MagicMock())
+    api.update_wine.assert_called()
+    shown = query2.edit_message_text.call_args.args[0]
+    assert "expired" not in shown.lower()
+
+
+@pytest.mark.asyncio
+async def test_stale_update_other_wine_refused_after_add():
+    api = _add_api([EXISTING, _other_cellar()])
+    handler = _redis_handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    buttons = _buttons(status)
+    add68 = next(
+        b for b in buttons
+        if b.text.startswith(ADD_BOTTLE_PREFIX) and "w:68" in b.callback_data
+    )
+    upd70 = next(
+        b for b in buttons
+        if "(update details)" in b.text and "w:70" in b.callback_data
+    )
+    tap, query = _callback(handler, add68.callback_data)
+    await handler._handle_callback(tap, MagicMock())
+    api.add_stock.assert_called()
+    assert handler._label_cards["4242:7"].get("wine_id") == 68
+    tap2, query2 = _callback(handler, upd70.callback_data)
+    await handler._handle_callback(tap2, MagicMock())
+    api.update_wine.assert_not_called()
+    shown = query2.edit_message_text.call_args.args[0]
+    assert "another wine" in shown.lower()
+    undo = next(
+        b
+        for row in query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        for b in row
+        if "Undo" in b.text
+    )
+    tap3, query3 = _callback(handler, undo.callback_data)
+    await handler._handle_callback(tap3, MagicMock())
+    api.remove_stock.assert_called()
+    shown_undo = query3.edit_message_text.call_args.args[0]
+    assert "another wine" not in shown_undo.lower()
+    assert "expired" not in shown_undo.lower()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_stale_update_other_wine_refused():
+    api = _add_api([EXISTING, _other_cellar()])
+    handler = _redis_handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    buttons = _buttons(status)
+    add68 = next(
+        b for b in buttons
+        if b.text.startswith(ADD_BOTTLE_PREFIX) and "w:68" in b.callback_data
+    )
+    upd70 = next(
+        b for b in buttons
+        if "(update details)" in b.text and "w:70" in b.callback_data
+    )
+    tap_a, q_a = _callback(handler, add68.callback_data)
+    tap_b, q_b = _callback(handler, upd70.callback_data)
+    await asyncio.gather(
+        handler._handle_callback(tap_a, MagicMock()),
+        handler._handle_callback(tap_b, MagicMock()),
+    )
+    await _drain()
+    api.update_wine.assert_not_called()
+    assert api.add_stock.call_count == 1
+    bound = any(
+        c.args and "another wine" in str(c.args[0]).lower()
+        for q in (q_a, q_b)
+        for c in q.edit_message_text.call_args_list
+    )
+    busy = any(
+        c.args and "Still working" in str(c.args[0])
+        for q in (q_a, q_b)
+        for c in q.answer.call_args_list
+    )
+    assert bound or busy
+
+
+@pytest.mark.asyncio
+async def test_open_card_shows_fresh_lookup_not_stored_vivino():
+    cellar = {**EXISTING, "vivino_rating": 3.9, "critic_score": 88}
+    api = _add_api([cellar])
+    handler = _handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    grok = handler._label_cards["4242:7"].get("grok_data") or {}
+    assert grok.get("vivino_rating") == 3.9
+    await handler._enrich_label_card_async(
+        status, dict(LABEL), api, None, result=_real_lookup(),
+    )
+    await _drain()
+    grok = handler._label_cards["4242:7"].get("grok_data") or {}
+    assert grok.get("vivino_rating") == 4.4
+    text = status.edit_text.call_args.args[0]
+    assert "4.4" in text
+    assert "3.9" not in text
+
+
+@pytest.mark.asyncio
+async def test_immediate_add_apply_failure_retries_refresh():
+    api = _add_api()
+    api.apply_references.side_effect = RuntimeError("save failed")
+    handler = _handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    await handler._enrich_label_card_async(
+        status, dict(LABEL), api, None, result=_real_lookup(),
+    )
+    await _drain()
+    add = next(b for b in _buttons(status) if b.text.startswith(ADD_BOTTLE_PREFIX))
+    tap, query = _callback(handler, add.callback_data)
+    await handler._handle_callback(tap, MagicMock())
+    await _drain()
+    api.apply_references.assert_called()
+    api.refresh_references.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_immediate_update_apply_failure_retries_refresh():
+    api = _add_api()
+    api.apply_references.side_effect = RuntimeError("save failed")
+    handler = _handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    await handler._enrich_label_card_async(
+        status, dict(LABEL), api, None, result=_real_lookup(),
+    )
+    await _drain()
+    update = next(b for b in _buttons(status) if "(update details)" in b.text)
+    tap, query = _callback(handler, update.callback_data)
+    await handler._handle_callback(tap, MagicMock())
+    if handler._label_cards["4242:7"].get("prompt_kind") == "overwrite":
+        yes = next(b for b in _last_markup_buttons(status) if "Yes, apply" in b.text)
+        tap, query = _callback(handler, yes.callback_data)
+        await handler._handle_callback(tap, MagicMock())
+    await _drain()
+    api.update_wine.assert_called()
+    api.apply_references.assert_called()
+    api.refresh_references.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_immediate_drink_apply_failure_retries_refresh():
+    api = _drink_api()
+    api.apply_references.side_effect = RuntimeError("save failed")
+    api.refresh_references.return_value = {"updated": False}
+    handler = _handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    await handler._enrich_label_card_async(
+        status, dict(LABEL), api, None, result=_real_lookup(),
+    )
+    await _drain()
+    drank = next(b for b in _buttons(status) if b.text.startswith("🍷 Drank it ("))
+    tap, query = _callback(handler, drank.callback_data)
+    await handler._handle_callback(tap, MagicMock())
+    await _drain()
+    api.remove_stock.assert_called()
+    api.apply_references.assert_called()
+    api.refresh_references.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_django_rejected_ratings_are_not_resent():
+    api = _add_api()
+    api.apply_references.return_value = {"updated": False}
+    handler = _redis_handler(api)
+    status = _status()
+    await handler._handle_triage_label(status, dict(LABEL), photo_data=b"FRONT")
+    await _drain()
+    await handler._enrich_label_card_async(
+        status, dict(LABEL), api, None, result=_real_lookup(),
+    )
+    await _drain()
+    add = next(b for b in _buttons(status) if b.text.startswith(ADD_BOTTLE_PREFIX))
+    tap, query = _callback(handler, add.callback_data)
+    await handler._handle_callback(tap, MagicMock())
+    await _drain()
+    n = api.apply_references.call_count
+    assert n >= 1
+    assert handler._label_cards["4242:7"].get("refs_rejected") is True
+    await handler._enrich_label_card_async(
+        status, dict(LABEL), api, None, result=_real_lookup(),
+    )
+    await _drain()
+    tap2, query2 = _callback(handler, add.callback_data)
+    await handler._handle_callback(tap2, MagicMock())
+    await _drain()
+    assert api.apply_references.call_count == n
+    api.refresh_references.assert_not_called()

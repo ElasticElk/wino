@@ -1016,6 +1016,21 @@ def test_stored_references_win_over_the_vision_guess():
     assert "market_price" not in data
 
 
+def test_fresh_lookup_wins_over_stored_cellar_on_redraw():
+    data = {
+        "name": "Chenin",
+        "vivino_rating": 4.4,
+        "reference_lookup": {
+            "updated": True,
+            "vivino_rating": 4.4,
+            "details": {"vivino_rating": {"value": 4.4, "confidence": "high"}},
+        },
+    }
+    _merge_stored_references(data, {"vivino_rating": 3.9, "critic_score": 88})
+    assert data["vivino_rating"] == 4.4
+    assert data["critic_score"] == 88
+
+
 def test_clean_wine_data_drops_the_lookup_blob():
     clean = _clean_wine_data({
         "name": "Old Vine Chenin",
