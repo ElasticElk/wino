@@ -1977,21 +1977,53 @@ def _truncate_button(prefix: str, label: str, suffix: str = "",
 
 
 def _fit_labelled_wine(prefix: str, wine: dict, suffix: str = "",
-                       limit: int = BUTTON_TEXT_LIMIT) -> str:
+                       limit: int = BUTTON_TEXT_LIMIT, *,
+                       keep_producer: bool = False) -> str:
     """prefix + name, dropping producer then vintage before cutting tokens."""
     name = str(wine.get("name") or "that wine").strip() or "that wine"
     producer = str(wine.get("producer") or "").strip()
     vintage = str(wine.get("vintage") or "").strip()
     room = max(8, limit - _telegram_len(prefix) - _telegram_len(suffix))
-    for parts in (
+    sequences = (
         [name, producer, vintage],
         [name, vintage],
         [name],
-    ):
+    )
+    if keep_producer and producer:
+        sequences = (
+            [name, producer, vintage],
+            [name, producer],
+        )
+    for parts in sequences:
         label = " · ".join(p for p in parts if p)
         if _telegram_len(label) <= room:
             return f"{prefix}{label}{suffix}"
+    if keep_producer and producer:
+        sep = " · "
+        tail = producer.split()[-1]
+        tail_fit = _clip_tokens(tail, max(4, min(_telegram_len(tail), room // 2)))
+        name_room = max(8, room - _telegram_len(sep) - _telegram_len(tail_fit))
+        return (
+            f"{prefix}{_clip_tokens(name, name_room)}{sep}{tail_fit}{suffix}"
+        )
     return f"{prefix}{_clip_tokens(name, room)}{suffix}"
+
+
+def _unique_labelled_wines(prefix: str, wines: list, suffix: str = "",
+                           limit: int = BUTTON_TEXT_LIMIT) -> list[str]:
+    """Fit each wine; if two labels collide, keep a shortened producer."""
+    wines = list(wines or [])
+    texts = [
+        _fit_labelled_wine(prefix, w, suffix, limit=limit) for w in wines
+    ]
+    if len(wines) > 1 and len(set(texts)) != len(texts):
+        texts = [
+            _fit_labelled_wine(
+                prefix, w, suffix, limit=limit, keep_producer=True,
+            )
+            for w in wines
+        ]
+    return texts
 
 
 def _its_existing_button(wine: dict, *, update: bool = False) -> str:
@@ -5482,6 +5514,51 @@ class TelegramBotHandler:
         self._label_cards[key] = entry
         return entry
 
+    def _hold_scan_prompt(self, message, kind, extra, markup) -> None:
+        self._touch_label_card(
+            message,
+            prompt_kind=kind,
+            prompt_extra=extra,
+            prompt_markup=markup,
+        )
+
+    def _clear_scan_prompt(self, message) -> None:
+        self._touch_label_card(
+            message,
+            prompt_kind=None,
+            prompt_extra=None,
+            prompt_markup=None,
+        )
+
+    def _drop_scan_edit_keys(self, card) -> None:
+        keys = list((card or {}).get("edit_keys") or [])
+        if not keys:
+            return
+        with self._lock:
+            for k in keys:
+                self.pending_store.pop(k, None)
+
+    def _scan_refs_aborted(self, status_msg, api=None, pending_key="") -> bool:
+        """True when Cancel (or a dropped pending) must stop lookups and redraws."""
+        if not status_msg:
+            return False
+        card = dict(self._label_cards.get(self._card_key(status_msg)) or {})
+        if card.get("cancelled"):
+            return True
+        stored = pending_key or card.get("pending_key") or ""
+        if not stored or api is None:
+            return False
+        if self._get_pending(api, stored):
+            return False
+        if not card.get("had_pending"):
+            return False
+        if (
+            card.get("committed") or card.get("drunk") or card.get("wine_id")
+            or card.get("looking") or card.get("listed")
+        ):
+            return False
+        return True
+
     def _remember_paid(self, message, wine_id, paid) -> None:
         if paid is None or not wine_id:
             return
@@ -5791,8 +5868,10 @@ class TelegramBotHandler:
             f"🍷 <b>{heading}:</b> {name}{tip}\n\n"
             f"📍 <b>Where are you storing this?</b>"
         )
+        markup = InlineKeyboardMarkup(keyboard)
+        self._hold_scan_prompt(query.message, "storage", extra, markup)
         await self._edit_with_scan_notes(
-            query, extra, InlineKeyboardMarkup(keyboard), card=card,
+            query, extra, markup, card=card,
         )
 
     async def _add_pending_wine(
@@ -6774,16 +6853,19 @@ class TelegramBotHandler:
                 photo_data=pending.get("photo_front") or pending.get("photo_data") or b"",
             )
             had = f"I had it as <b>{wrong}</b>" if wrong else "That reading was wrong"
-            await _safe_edit(query,
+            extra = (
                 f"\u2717 {had}.\n\n"
                 f"Type the producer, name and vintage and I'll look it up — "
-                f"or send a closer label photo.",
-                parse_mode="HTML",
+                f"or send a closer label photo."
             )
+            self._hold_scan_prompt(query.message, "wrong_wine", extra, None)
+            await _safe_edit(query, extra, parse_mode="HTML")
             return
 
         if action == "x":
-            barcode = data.get("barcode", "")
+            card = self._touch_label_card(query.message, cancelled=True) or {}
+            self._drop_scan_edit_keys(card)
+            barcode = data.get("barcode", "") or card.get("pending_key") or ""
             self._clear_producer_wait(str(tap_chat or ""), api, barcode=barcode)
             if barcode:
                 self._resolve_pending(api, barcode)
@@ -6888,6 +6970,7 @@ class TelegramBotHandler:
                 keyboard.extend(_another_photo_row(barcode, pending))
                 extra = "📍 <b>Where are you storing this?</b>"
                 markup = InlineKeyboardMarkup(keyboard)
+                self._hold_scan_prompt(query.message, "storage", extra, markup)
                 if card.get("grok_data"):
                     await self._edit_with_scan_notes(
                         query, extra, markup, card=card,
@@ -6934,6 +7017,7 @@ class TelegramBotHandler:
                     check_duplicate=bool(self._card_logged_item(query.message)),
                 )
                 if result.get("error") == "recent_duplicate":
+                    self._clear_scan_prompt(query.message)
                     self._touch_label_card(
                         query.message, guard=True, wine_id=wine_id,
                         wine_name=result.get("wine_name"), in_progress=False,
@@ -6950,6 +7034,7 @@ class TelegramBotHandler:
                 if "error" in result:
                     await _safe_edit(query,f"⚠️ {result['error']}")
                 else:
+                    self._clear_scan_prompt(query.message)
                     self._touch_label_card(
                         query.message, item_id=result.get("item_id"),
                         wine_name=result.get("wine_name"),
@@ -8200,7 +8285,14 @@ class TelegramBotHandler:
                 edit_data = dict(self.pending_store.get(edit_key, {}))
                 grok_data = edit_data.get("grok_merged")
             if not grok_data:
-                await _safe_edit(query, "Already updated.")
+                card = self._card_logged_item(query.message)
+                if card.get("committed") and card.get("wine_id") == wine_id:
+                    await _safe_edit(query, "Already updated.")
+                else:
+                    await _safe_edit(
+                        query,
+                        "That reading expired. Send another photo.",
+                    )
                 return
             try:
                 current = {}
@@ -8222,20 +8314,25 @@ class TelegramBotHandler:
                     for field, old, new in overwrites:
                         lines.append(f"• {field}: {old} → {new}")
                     lines.append("\nI won't overwrite those without a tap.")
+                    extra = "\n".join(lines)
+                    markup = InlineKeyboardMarkup([
+                        [InlineKeyboardButton(
+                            "Yes, apply those changes",
+                            callback_data=_cb("edc", wine_id=wine_id, original="all"),
+                        )],
+                        [InlineKeyboardButton(
+                            "Only fill blanks",
+                            callback_data=_cb("edc", wine_id=wine_id, original="fill"),
+                        )],
+                        [InlineKeyboardButton("❌ Cancel", callback_data=_cb("x"))],
+                    ])
+                    self._hold_scan_prompt(
+                        query.message, "overwrite", extra, markup,
+                    )
                     await _safe_edit(query,
-                        "\n".join(lines),
+                        extra,
                         parse_mode="HTML",
-                        reply_markup=InlineKeyboardMarkup([
-                            [InlineKeyboardButton(
-                                "Yes, apply those changes",
-                                callback_data=_cb("edc", wine_id=wine_id, original="all"),
-                            )],
-                            [InlineKeyboardButton(
-                                "Only fill blanks",
-                                callback_data=_cb("edc", wine_id=wine_id, original="fill"),
-                            )],
-                            [InlineKeyboardButton("❌ Cancel", callback_data=_cb("x"))],
-                        ]),
+                        reply_markup=markup,
                     )
                     return
                 result = api.update_wine(wine_id, apply) if apply else current
@@ -8249,10 +8346,12 @@ class TelegramBotHandler:
 
                 with self._lock:
                     self.pending_store.pop(edit_key, None)
+                self._clear_scan_prompt(query.message)
                 self._touch_label_card(
                     query.message, committed=True, wine_id=wine_id,
                     wine_name=result.get("name") or "",
-                    in_progress=False,
+                    stock_count=result.get("stock_count"),
+                    in_progress=False, updated=True,
                 )
                 pending_key = (
                     self._card_logged_item(query.message).get("pending_key") or ""
@@ -10557,6 +10656,7 @@ class TelegramBotHandler:
         if (
             card.get("looking") or card.get("listed") or card.get("in_progress")
             or card.get("committed") or card.get("drunk") or card.get("wine_id")
+            or card.get("cancelled") or card.get("prompt_kind")
         ):
             return True
         if not pending_key:
@@ -10757,6 +10857,10 @@ class TelegramBotHandler:
             timings["photo_to_rating_ms"] = int(
                 (time.monotonic() - timings.get("t0", time.monotonic())) * 1000
             )
+            if self._scan_refs_aborted(status_msg, api, pending_key):
+                logger.info("[label-refs] skip finish: cancelled or pending gone")
+                self._log_label_timing(timings)
+                return
             card = dict(self._label_cards.get(self._card_key(status_msg)) or {})
             pending = self._get_pending(api, pending_key) if pending_key else {}
             live = pending.get("grok_merged") or card.get("grok_data") or card_data
@@ -10855,6 +10959,10 @@ class TelegramBotHandler:
         previewing = bool(
             (self._label_cards.get(self._card_key(status_msg)) or {}).get("preview")
         )
+        if reuse_key:
+            held = self._label_cards.get(self._card_key(status_msg)) or {}
+            if held.get("cancelled") or held.get("prompt_kind"):
+                return
         if reuse_key or previewing:
             barcode = ""
         elif not barcode:
@@ -10932,34 +11040,53 @@ class TelegramBotHandler:
 
         suffix = ""
         keyboard = []
+        edit_keys = []
 
         if hits:
             if existing:
                 _merge_stored_references(grok_data, existing)
             suffix = _match_question_suffix(grok_data, hits, existing)
+            updatable_hits = [w for w in hits if _can_update_wine(grok_data, w)]
+            updatable_ids = {w["id"] for w in updatable_hits}
+            plain_hits = [w for w in hits if w["id"] not in updatable_ids]
+            add_labels = dict(zip(
+                (w["id"] for w in updatable_hits),
+                _unique_labelled_wines(ADD_BOTTLE_PREFIX, updatable_hits),
+            ))
+            update_labels = dict(zip(
+                (w["id"] for w in updatable_hits),
+                _unique_labelled_wines(
+                    "\u270f\ufe0f It's ", updatable_hits, " (update details)",
+                ),
+            ))
+            its_labels = dict(zip(
+                (w["id"] for w in plain_hits),
+                _unique_labelled_wines("It's ", plain_hits),
+            ))
             for wine in hits:
-                can_update = _can_update_wine(grok_data, wine)
-                if can_update:
-                    edit_key = f"_edit_{wine['id']}"
+                wid = wine["id"]
+                if wid in add_labels:
+                    edit_key = f"_edit_{wid}"
+                    edit_keys.append(edit_key)
                     with self._lock:
                         self.pending_store[edit_key] = {
-                            "wine_id": wine["id"],
+                            "wine_id": wid,
                             "grok_merged": grok_data,
                             "time": time.time(),
                             "photo_data": photo_data,
                         }
                     keyboard.append([InlineKeyboardButton(
-                        _add_bottle_button(wine),
-                        callback_data=_cb("in", wine_id=wine["id"]),
+                        add_labels[wid],
+                        callback_data=_cb("in", wine_id=wid),
                     )])
                     keyboard.append([InlineKeyboardButton(
-                        _its_existing_button(wine, update=True),
-                        callback_data=_cb("edc", wine_id=wine["id"]),
+                        update_labels[wid],
+                        callback_data=_cb("edc", wine_id=wid),
                     )])
                 else:
                     keyboard.append([InlineKeyboardButton(
-                        _its_existing_button(wine),
-                        callback_data=_cb("in", wine_id=wine["id"]),
+                        its_labels[wid],
+                        callback_data=_cb("in", wine_id=wid),
                     )])
             drink_id = existing["id"] if existing else (
                 hits[0]["id"] if len(hits) == 1 else None
@@ -11057,6 +11184,8 @@ class TelegramBotHandler:
         key = self._card_key(status_msg)
         card = self._label_cards.get(key) or {}
         card["wine"] = _taste_wine(grok_data)
+        if edit_keys:
+            card["edit_keys"] = edit_keys
         card.pop("preview", None)
         self._label_cards[key] = card
 
@@ -11192,6 +11321,9 @@ class TelegramBotHandler:
     def _kick_label_refs(self, status_msg, grok_data: dict, api, suffix: str, markup,
                          pending_key: str = ""):
         """Fire-and-forget wrapper to schedule _enrich_label_card_async."""
+        if self._scan_refs_aborted(status_msg, api, pending_key):
+            logger.info("[label-refs] skip kick: cancelled or pending gone")
+            return
         key = self._card_key(status_msg)
         self._save_scan_card(
             status_msg, grok_data, suffix=suffix, pending_key=pending_key,
@@ -11230,6 +11362,9 @@ class TelegramBotHandler:
         and a price when they arrive.
         """
         key = self._card_key(status_msg)
+        if self._scan_refs_aborted(status_msg, api):
+            logger.info("[label-refs] skip enrich: cancelled or pending gone")
+            return
         loop = asyncio.get_running_loop()
         ident = _lookup_identity(grok_data)
         name = str(ident.get("name") or "").strip()
@@ -11253,6 +11388,9 @@ class TelegramBotHandler:
         except Exception as e:
             logger.warning(f"[label-refs] lookup failed: {e}")
             result = {"updated": False}
+        if self._scan_refs_aborted(status_msg, api):
+            logger.info("[label-refs] skip enrich after lookup: cancelled")
+            return
 
         if result.get("updated"):
             for field in ("critic_score", "vivino_rating", "category_rating",
@@ -11329,6 +11467,20 @@ class TelegramBotHandler:
                 pending_gone = pending is None
         keep_card = entry.get("looking") or entry.get("listed")
         pending_row = self._get_pending(api, stored) if stored else {}
+        if entry.get("prompt_kind"):
+            wine_id = entry.get("wine_id")
+            if wine_id and result.get("updated"):
+                try:
+                    await loop.run_in_executor(
+                        None,
+                        functools.partial(api.apply_references, wine_id, result),
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"[enrich] apply_references failed for wine #{wine_id}: {e}"
+                    )
+            await self._paint_held_prompt(status_msg, grok_data, entry)
+            return
         acted = (
             entry.get("drunk")
             or entry.get("committed")
@@ -11361,6 +11513,9 @@ class TelegramBotHandler:
                     self._kick_enrich(
                         wine_id, status_msg.chat_id, api, grok_data.get("name", ""),
                     )
+            if entry.get("updated") and not entry.get("in_progress"):
+                await self._paint_updated_card(status_msg, grok_data, entry)
+                return
             # Paint only once stock is logged. A committed Add still showing
             # the fridge picker has no item_id yet — do not overwrite it.
             finished = (
@@ -11417,6 +11572,35 @@ class TelegramBotHandler:
                 )
         except Exception as e:
             logger.info(f"[label-refs] card edit failed: {e}")
+
+    async def _paint_held_prompt(self, status_msg, grok_data, entry):
+        """Keep an intermediate prompt's buttons; optionally refresh the text."""
+        kind = entry.get("prompt_kind")
+        if kind == "wrong_wine":
+            return
+        extra = entry.get("prompt_extra") or ""
+        markup = entry.get("prompt_markup")
+        card = {**entry, "grok_data": grok_data}
+        text = _with_scan_notes(card, extra)
+        try:
+            await status_msg.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        except Exception as e:
+            logger.info(f"[label-refs] held prompt edit failed: {e}")
+
+    async def _paint_updated_card(self, status_msg, grok_data, entry):
+        """Ratings on the update confirmation — no match-card action buttons."""
+        name = (
+            entry.get("wine_name") or (grok_data or {}).get("name") or "Wine"
+        )
+        extra = f"✅ <b>Updated:</b> {html.escape(str(name), quote=False)}"
+        stock = entry.get("stock_count")
+        if stock not in (None, ""):
+            extra += f"\n📊 In stock: {stock}"
+        text = _with_scan_notes({**entry, "grok_data": grok_data}, extra)
+        try:
+            await status_msg.edit_text(text, parse_mode="HTML", reply_markup=None)
+        except Exception as e:
+            logger.info(f"[label-refs] updated card edit failed: {e}")
 
     async def _paint_enriched_committed_card(self, status_msg, api, grok_data, entry):
         """Patch ratings into an Add/Drank card without restoring one-shot buttons."""
