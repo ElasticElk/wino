@@ -615,6 +615,13 @@ def _winelist_text(value) -> str:
 
 # Whole-word grapes. "blanc" after a red grape (Grenache Blanc, Cabernet Blanc)
 # is white. Muscat is either colour. A red+white mix is a blend.
+_KIND_WHITE = "white"
+_KIND_RED = "red"
+_KIND_ROSE = "rose"
+_KIND_SPARKLING = "sparkling"
+_KIND_BLEND = "blend"
+_KIND_EITHER = "either"
+
 _WHITE_GRAPE_WORDS = {
     "chenin", "chardonnay", "riesling", "viognier", "semillon",
     "albarino", "verdelho", "chasselas", "colombard", "marsanne",
@@ -636,16 +643,197 @@ _RED_GRAPE_PAIRS = {
     ("petit", "verdot"),
 }
 _EITHER_GRAPE_WORDS = {"muscat", "moscato", "moscatel"}
-_WHITE_SUFFIXES = {"blanc", "blanco", "bianco"}
+
+# Bare heads only count when a neighbouring word is not a conflicting
+# qualifier (cabernet franc is not Cabernet Sauvignon; pinot grigio is
+# not Pinot Noir). Unambiguous aliases (cab sauv, sb, pinot noir) skip this.
+_HEAD_CONFLICTS = {
+    "cabernet": {"franc", "blanc"},
+    "cab": {"franc", "blanc"},
+    "pinot": {"gris", "grigio", "blanc", "meunier"},
+    "sauvignon": {"cabernet"},
+    "grenache": {"blanc", "blanco"},
+    "garnacha": {"blanc", "blanca", "blanco"},
+}
+
+_NAME_STOP = {
+    "the", "and", "of", "wine", "wines", "estate", "cellar", "cellars",
+    "domaine", "chateau", "vintage", "nv", "de", "du", "le", "la", "les",
+    "di", "del", "das", "der",
+}
+
+_VOCAB_SYNONYMS = {
+    "syrah": ("shiraz",),
+    "shiraz": ("syrah",),
+    "grenache": ("garnacha",),
+    "garnacha": ("grenache",),
+    "mourvedre": ("monastrell", "mataro"),
+    "monastrell": ("mourvedre", "mataro"),
+    "mataro": ("mourvedre", "monastrell"),
+    "zinfandel": ("primitivo",),
+    "primitivo": ("zinfandel",),
+    "cinsault": ("cinsaut",),
+    "cinsaut": ("cinsault",),
+    "muscat": ("moscato", "moscatel"),
+    "pinot gris": ("pinot grigio",),
+    "pinot grigio": ("pinot gris",),
+    "grenache blanc": ("garnacha blanca",),
+    "cabernet sauvignon": ("cab sauv", "cab sav", "cabernet", "cab"),
+    "sauvignon blanc": ("sauv blanc", "sb", "s b", "sauvignon"),
+    "cabernet franc": ("cab franc",),
+    "chardonnay": ("chard",),
+    "chenin blanc": ("chenin",),
+    "pinot noir": ("pinot",),
+    "cap classique": ("methode cap classique", "mcc"),
+    "smv": (
+        "shiraz mourvedre viognier", "syrah mourvedre viognier",
+    ),
+    "gsm": (
+        "grenache syrah mourvedre", "grenache shiraz mourvedre",
+    ),
+}
+
+
+def _build_grape_style_vocab():
+    """One vocabulary: colour-list grapes, styles, blends, abbreviations."""
+    vocab = {}
+    kinds = {}
+
+    def add(canon, kind, *aliases):
+        key = _fold_visible(canon)
+        if not key:
+            return
+        bucket = vocab.setdefault(key, set())
+        bucket.add(key)
+        kinds.setdefault(key, kind)
+        for alias in aliases:
+            folded = _fold_visible(alias)
+            if folded:
+                bucket.add(folded)
+
+    for word in _WHITE_GRAPE_WORDS:
+        add(word, _KIND_WHITE)
+    for word in _RED_GRAPE_WORDS:
+        add(word, _KIND_RED)
+    for word in _EITHER_GRAPE_WORDS:
+        add(word, _KIND_EITHER)
+    for pair in _WHITE_GRAPE_PAIRS:
+        add(" ".join(pair), _KIND_WHITE)
+    for pair in _RED_GRAPE_PAIRS:
+        add(" ".join(pair), _KIND_RED)
+    add("rose", _KIND_ROSE, "blush")
+    add("sparkling", _KIND_SPARKLING)
+    add("brut", _KIND_SPARKLING)
+    add("champagne", _KIND_SPARKLING)
+    add("cremant", _KIND_SPARKLING)
+    add("cap classique", _KIND_SPARKLING, "methode cap classique", "mcc")
+    add("smv", _KIND_BLEND)
+    add("gsm", _KIND_BLEND)
+    add("bordeaux blend", _KIND_BLEND, "bordeaux")
+    for canon, aliases in _VOCAB_SYNONYMS.items():
+        key = _fold_visible(canon)
+        if key not in vocab:
+            add(canon, kinds.get(key, _KIND_EITHER), *aliases)
+            continue
+        vocab[key].update(_fold_visible(a) for a in aliases if a)
+    phrase_to_canon = {}
+    for canon, aliases in vocab.items():
+        phrase_to_canon[canon] = canon
+        for alias in aliases:
+            prev = phrase_to_canon.get(alias)
+            if prev is None or len(canon.split()) >= len(prev.split()):
+                phrase_to_canon[alias] = canon
+    return vocab, kinds, phrase_to_canon
+
+
+_GRAPE_STYLE_VOCAB, _VOCAB_KIND, _PHRASE_TO_CANON = _build_grape_style_vocab()
+
+
+def grape_style_vocabulary() -> tuple[str, ...]:
+    """Canonical grape/style phrases (folded) the support checker knows."""
+    return tuple(sorted(_GRAPE_STYLE_VOCAB))
+
+
+def _phrase_spans(tokens: list[str]) -> list[tuple[int, int, str]]:
+    """Longest-first grape/style spans in a token list."""
+    used = [False] * len(tokens)
+    found = []
+    for n in range(len(tokens), 0, -1):
+        for i in range(0, len(tokens) - n + 1):
+            if any(used[i:i + n]):
+                continue
+            cand = " ".join(tokens[i:i + n])
+            canon = _PHRASE_TO_CANON.get(cand)
+            if canon is None:
+                continue
+            used[i:i + n] = [True] * n
+            found.append((i, i + n, canon))
+    return found
+
+
+def _alias_unconflicted(alias: str, vis: str) -> bool:
+    """False when an ambiguous head sits next to a conflicting qualifier."""
+    padded = f" {vis} "
+    if f" {alias} " not in padded:
+        return False
+    conflicts = _HEAD_CONFLICTS.get(alias)
+    if not conflicts:
+        return True
+    tokens = vis.split()
+    for i, tok in enumerate(tokens):
+        if tok != alias:
+            continue
+        prev = tokens[i - 1] if i else ""
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if prev not in conflicts and nxt not in conflicts:
+            return True
+    return False
+
+
+def _covering_canons(folded: str) -> set[str]:
+    """Canons that this phrase is, or blend abbreviations that expand to it."""
+    canons = set()
+    mapped = _PHRASE_TO_CANON.get(folded)
+    if mapped:
+        canons.add(mapped)
+    if folded in _GRAPE_STYLE_VOCAB:
+        canons.add(folded)
+    padded = f" {folded} "
+    for canon, aliases in _GRAPE_STYLE_VOCAB.items():
+        if _VOCAB_KIND.get(canon) != _KIND_BLEND:
+            continue
+        if any(padded in f" {alias} " for alias in aliases):
+            canons.add(canon)
+    return canons
+
+
+def _phrase_supported(phrase: str, visible: str) -> bool:
+    """Literal whole-phrase match wins; otherwise a vocab alias may match.
+
+    Ambiguous heads (cabernet, pinot, grenache, …) still need a neighbour
+    that is not a conflicting qualifier, so Grenache Blanc is not Grenache.
+    """
+    folded = _fold_visible(phrase)
+    vis = _fold_visible(visible)
+    if not folded or not vis:
+        return False
+    if _alias_unconflicted(folded, vis):
+        return True
+    for canon in _covering_canons(folded):
+        for alias in _GRAPE_STYLE_VOCAB.get(canon, ()):
+            if alias == folded:
+                continue
+            if _alias_unconflicted(alias, vis):
+                return True
+    return False
 
 
 def _wine_colour_from_text(*parts: str) -> str | None:
     """'white', 'red', 'blend' or None (unknown / either, e.g. Muscat).
 
-    Whole words only, so Cabernet Blanc is not Cabernet. White variants
-    (Grenache Blanc, Pinot Blanc) count as white. A red+white mix
-    (Syrah/Viognier, Chenin/Cabernet) is a blend. Muscat on its own is
-    either colour — red Muscat is valid.
+    Whole phrases from the shared vocabulary, longest first, so Cabernet
+    Blanc is not Cabernet. A red+white mix is a blend. Muscat on its own
+    is either colour — red Muscat is valid.
     """
     tokens = _fold_visible(" ".join(p or "" for p in parts)).split()
     if not tokens:
@@ -653,31 +841,17 @@ def _wine_colour_from_text(*parts: str) -> str | None:
     white = False
     red = False
     either = False
-    i = 0
-    n = len(tokens)
-    while i < n:
-        nxt = tokens[i + 1] if i + 1 < n else None
-        pair = (tokens[i], nxt) if nxt else None
-        if pair in _WHITE_GRAPE_PAIRS or (nxt in _WHITE_SUFFIXES and (
-            tokens[i] in _RED_GRAPE_WORDS or tokens[i] in _WHITE_GRAPE_WORDS
-            or tokens[i] in _EITHER_GRAPE_WORDS or tokens[i] == "cabernet"
-            or tokens[i] == "pinot"
-        )):
+    for _start, _end, canon in _phrase_spans(tokens):
+        kind = _VOCAB_KIND.get(canon)
+        if kind == _KIND_WHITE:
             white = True
-            i += 2
-            continue
-        if pair in _RED_GRAPE_PAIRS:
+        elif kind == _KIND_RED:
             red = True
-            i += 2
-            continue
-        word = tokens[i]
-        if word in _WHITE_GRAPE_WORDS:
+        elif kind == _KIND_BLEND:
             white = True
-        elif word == "cabernet" or word in _RED_GRAPE_WORDS:
             red = True
-        elif word in _EITHER_GRAPE_WORDS:
+        elif kind == _KIND_EITHER:
             either = True
-        i += 1
     if white and red:
         return "blend"
     if white:
@@ -689,30 +863,26 @@ def _wine_colour_from_text(*parts: str) -> str | None:
     return None
 
 
-_ROSE_MARKERS = {"rose", "blush"}
-_SPARKLING_WORDS = {"mcc", "brut", "champagne", "sparkling", "cremant"}
-_SPARKLING_PHRASES = (
-    "cap classique", "methode cap classique", "methode traditionnelle",
-)
-
-
 def _style_type_from_text(*parts: str, producer: str = "") -> str | None:
     """RO from rose/blush; SP from MCC / Cap Classique / Brut / Champagne.
 
     Marker words that belong to the producer (Champagne Hills) are ignored.
-    Only used when the model omitted wine_type, so a stated WH/RE stands.
     """
-    blob = _fold_visible(" ".join(p or "" for p in parts))
-    if not blob:
+    prod = set(_fold_visible(producer).split())
+    tokens = [
+        tok for tok in _fold_visible(" ".join(p or "" for p in parts)).split()
+        if tok not in prod
+    ]
+    if not tokens:
         return None
-    prod_tokens = set(_fold_visible(producer).split())
-    tokens = [t for t in blob.split() if t not in prod_tokens]
-    rest = " ".join(tokens)
-    if any(p in rest for p in _SPARKLING_PHRASES) or (
-        set(tokens) & _SPARKLING_WORDS
-    ):
-        return "SP"
-    if set(tokens) & _ROSE_MARKERS:
+    rose = False
+    for _start, _end, canon in _phrase_spans(tokens):
+        kind = _VOCAB_KIND.get(canon)
+        if kind == _KIND_SPARKLING:
+            return "SP"
+        if kind == _KIND_ROSE:
+            rose = True
+    if rose:
         return "RO"
     return None
 
@@ -741,13 +911,18 @@ def wine_fields_consistent(entry: dict | None) -> bool:
 def reconcile_wine_type(entry: dict | None) -> dict:
     """Correct or clear wine_type when it conflicts with the grape. Never reject."""
     entry = entry or {}
+    wt = (entry.get("wine_type") or "").strip().upper()
+    name = _winelist_text(entry.get("name") or "")
+    producer = _winelist_text(entry.get("producer") or "")
+    if wt == "RE" and _style_type_from_text(name, producer=producer) == "RO":
+        entry["wine_type"] = "RO"
+        wt = "RO"
     if wine_fields_consistent(entry):
         return entry
     colour = _wine_colour_from_text(
         _winelist_text(entry.get("grape") or entry.get("grape_variety") or ""),
-        _winelist_text(entry.get("name") or ""),
+        name,
     )
-    wt = (entry.get("wine_type") or "").strip().upper()
     if colour == "white" and wt == "RE":
         entry["wine_type"] = "WH"
     elif colour == "red" and wt == "WH":
@@ -757,192 +932,62 @@ def reconcile_wine_type(entry: dict | None) -> dict:
     return entry
 
 
-_GRAPE_ALIASES = {
-    "syrah": ("syrah", "shiraz"),
-    "shiraz": ("syrah", "shiraz"),
-    "pinot gris": ("pinot gris", "pinot grigio"),
-    "pinot grigio": ("pinot gris", "pinot grigio"),
-    "grenache": ("grenache", "garnacha"),
-    "garnacha": ("grenache", "garnacha"),
-    "mourvedre": ("mourvedre", "monastrell", "mataro"),
-    "monastrell": ("mourvedre", "monastrell", "mataro"),
-    "mataro": ("mourvedre", "monastrell", "mataro"),
-    "zinfandel": ("zinfandel", "primitivo"),
-    "primitivo": ("zinfandel", "primitivo"),
-    "cinsault": ("cinsault", "cinsaut"),
-    "cinsaut": ("cinsault", "cinsaut"),
-    "muscat": ("muscat", "moscato", "moscatel"),
-    "chenin": ("chenin", "chenin blanc"),
-    "chenin blanc": ("chenin", "chenin blanc"),
-    "cabernet sauvignon": (
-        "cabernet sauvignon", "cab sauv", "cab sav", "cabernet", "cab",
-    ),
-    "sauvignon blanc": (
-        "sauvignon blanc", "sauv blanc", "sb", "sauvignon",
-    ),
-    "cabernet franc": ("cabernet franc", "cab franc"),
-    "chardonnay": ("chardonnay", "chard"),
-    "chard": ("chardonnay", "chard"),
-    "pinot noir": ("pinot noir", "pinot"),
-    "grenache blanc": ("grenache blanc", "garnacha blanca"),
-    "merlot": ("merlot",),
-    "pinotage": ("pinotage",),
-    "brut": ("brut",),
-    "champagne": ("champagne",),
-    "cap classique": ("cap classique", "methode cap classique", "mcc"),
-    "methode cap classique": (
-        "cap classique", "methode cap classique", "mcc",
-    ),
-    "mcc": ("mcc", "cap classique", "methode cap classique"),
-}
-
-# First words that are too generic to count as a grape match on their own.
-_AMBIGUOUS_GRAPE_HEADS = {
-    "cab", "cabernet", "sauvignon", "sauv", "sav", "pinot", "blanc",
-    "noir", "gris", "cap", "methode", "sb", "grenache", "garnacha",
-}
-
-# Bare heads only count when a neighbouring word is not a conflicting
-# qualifier (cabernet franc is not Cabernet Sauvignon; pinot grigio is
-# not Pinot Noir). Unambiguous aliases (cab sauv, sb, pinot noir) skip this.
-_HEAD_CONFLICTS = {
-    "cabernet": {"franc", "blanc"},
-    "cab": {"franc", "blanc"},
-    "pinot": {"gris", "grigio", "blanc", "meunier"},
-    "sauvignon": {"cabernet"},
-    "grenache": {"blanc", "blanco"},
-    "garnacha": {"blanc", "blanca", "blanco"},
-}
-
-_NAME_STOP = {
-    "the", "and", "of", "wine", "wines", "estate", "cellar", "cellars",
-    "domaine", "chateau", "vintage", "nv", "de", "du", "le", "la", "les",
-    "di", "del", "das", "der",
-}
-
-_GRAPE_GENERIC_WORDS = {
-    "blanc", "blanco", "bianco", "noir", "gris", "grigio", "rose", "blush",
-    "brut", "champagne", "sparkling", "classique", "methode", "mcc", "cap",
-    "red", "white", "wine", "sav", "sauv", "sb", "chard", "cab",
-    "cabernet", "sauvignon", "pinot",
-} | _WHITE_GRAPE_WORDS | _RED_GRAPE_WORDS | _EITHER_GRAPE_WORDS
-for _phrase, _aliases in _GRAPE_ALIASES.items():
-    _GRAPE_GENERIC_WORDS.update(_phrase.split())
-    for _alias in _aliases:
-        _GRAPE_GENERIC_WORDS.update(_alias.split())
-
-
-def _grape_candidates(grape: str) -> set[str]:
-    """Aliases and abbreviations that count as the same grape or style."""
-    folded = _fold_visible(grape)
-    if not folded:
-        return set()
-    blob = f" {folded} "
-    candidates = {folded}
-    found = []
-    for phrase in sorted(_GRAPE_ALIASES, key=len, reverse=True):
-        if phrase != folded and f" {phrase} " not in blob:
-            continue
-        if any(phrase == item or f" {phrase} " in f" {item} " for item in found):
-            continue
-        found.append(phrase)
-        candidates.add(phrase)
-        candidates.update(_GRAPE_ALIASES[phrase])
-    extra = set()
-    for alias in list(candidates):
-        parts = alias.split()
-        if len(parts) != 2:
-            continue
-        first = parts[0]
-        if first and first not in _AMBIGUOUS_GRAPE_HEADS and len(first) >= 3:
-            extra.add(first)
-    return {item for item in (candidates | extra) if item}
-
-
-def _alias_unconflicted(alias: str, vis: str) -> bool:
-    """False when an ambiguous head sits next to a conflicting qualifier."""
-    padded = f" {vis} "
-    if f" {alias} " not in padded:
-        return False
-    conflicts = _HEAD_CONFLICTS.get(alias)
-    if not conflicts:
-        return True
-    tokens = vis.split()
-    for i, tok in enumerate(tokens):
-        if tok != alias:
-            continue
-        prev = tokens[i - 1] if i else ""
-        nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
-        if prev not in conflicts and nxt not in conflicts:
-            return True
-    return False
-
-
 def _grape_supported(grape: str, visible: str) -> bool:
-    """True when the grape (or a common alias / abbreviation) appears.
-
-    Bare 'cabernet' / 'pinot' / 'sauvignon' / 'grenache' do not count when
-    a conflicting qualifier (franc, grigio, blanc, …) is next to them.
-    """
-    if not grape or not visible:
-        return False
-    vis = _fold_visible(visible)
-    for alias in _grape_candidates(grape):
-        if _alias_unconflicted(alias, vis):
-            return True
-    return False
-
-
-def _grape_phrases_in(name: str) -> list[str]:
-    """Longest grape/style phrases printed in a name, subsets dropped."""
-    folded = _fold_visible(name)
-    if not folded:
-        return []
-    blob = f" {folded} "
-    phrases = set(_GRAPE_ALIASES)
-    for aliases in _GRAPE_ALIASES.values():
-        phrases.update(aliases)
-    found = []
-    for phrase in sorted(phrases, key=len, reverse=True):
-        if len(phrase) < 3 and phrase not in {"sb"}:
-            continue
-        if phrase != folded and f" {phrase} " not in blob:
-            continue
-        if any(phrase == item or f" {phrase} " in f" {item} " for item in found):
-            continue
-        found.append(phrase)
-    return found
+    """True when the grape or style is printed, or a vocab alias of it is."""
+    return _phrase_supported(grape, visible)
 
 
 def _name_identifying_words(name: str) -> list[str]:
     """Cuvée / producer-style words — not grape, style, or generic filler."""
+    tokens = _fold_visible(name).split()
+    covered = set()
+    for start, end, _canon in _phrase_spans(tokens):
+        covered.update(range(start, end))
     return [
-        word for word in _fold_visible(name).split()
-        if word not in _NAME_STOP
-        and word not in _GRAPE_GENERIC_WORDS
+        word for i, word in enumerate(tokens)
+        if i not in covered
+        and word not in _NAME_STOP
         and len(word) > 2
         and not word.isdigit()
     ]
 
 
+def _rebuild_name_without(name: str, drop: set[int]) -> str:
+    """Rebuild `name` skipping folded-token indexes in `drop`. Tidies - and /."""
+    fold_i = 0
+    kept = []
+    for raw in re.findall(r"\S+", name):
+        folded_words = _fold_visible(raw).split()
+        if not folded_words:
+            continue
+        remain = [
+            word for j, word in enumerate(folded_words)
+            if (fold_i + j) not in drop
+        ]
+        fold_i += len(folded_words)
+        if not remain:
+            continue
+        if remain == folded_words:
+            cleaned = raw.strip("-/")
+            if cleaned:
+                kept.append(cleaned)
+        else:
+            kept.append(" ".join(remain))
+    text = re.sub(r"[\s\-/]+", " ", " ".join(kept))
+    return text.strip(" -/")
+
+
 def _strip_unsupported_grape_from_name(name: str, visible: str) -> str:
-    """Drop grape words the transcription cannot support from the display name."""
-    unsupported = [
-        phrase for phrase in _grape_phrases_in(name)
-        if not _grape_supported(phrase, visible)
-    ]
-    if not unsupported:
-        return name
+    """Drop unsupported grape/style spans from the display name, by token."""
+    tokens = _fold_visible(name).split()
     drop = set()
-    for phrase in unsupported:
-        drop.update(phrase.split())
-        for alias in _GRAPE_ALIASES.get(phrase, ()):
-            drop.update(alias.split())
-    kept = [
-        token for token in name.split()
-        if _fold_visible(token) not in drop
-    ]
-    return " ".join(kept).strip()
+    for start, end, _canon in _phrase_spans(tokens):
+        phrase = " ".join(tokens[start:end])
+        if not _phrase_supported(phrase, visible):
+            drop.update(range(start, end))
+    if not drop:
+        return name
+    return _rebuild_name_without(name, drop)
 
 
 def _name_only_repeats_producer(name: str, producer: str) -> bool:
@@ -957,14 +1002,13 @@ def _name_only_repeats_producer(name: str, producer: str) -> bool:
 
 
 def _name_words_supported(name: str, visible: str) -> bool:
-    """True when identifying words and grape words in the name are supported.
+    """True when identifying words and grape/style spans are supported.
 
-    Grape abbreviations (cab sauv, sb, shiraz/syrah, MCC, …) count. A
-    grape-only name such as 'Cabernet Sauvignon' needs those aliases in
-    visible_text. Invented cuvée words (Sunfall) still must appear
-    literally. A name with neither identifying words nor a supported
-    grape is not supported — so 'Northridge Cabernet Sauvignon' against
-    'NORTHRIDGE' or a printed Chenin is not readable.
+    A word counts as supported if it appears literally in visible_text
+    (case, accents and punctuation folded) or belongs to a vocabulary
+    phrase whose alias is printed. Invented cuvée words (Sunfall) still
+    must appear literally. Literal presence always wins, so a printed
+    grape is never downgraded just because a list omitted it.
     """
     if not name:
         return True
@@ -972,12 +1016,13 @@ def _name_words_supported(name: str, visible: str) -> bool:
         return False
     identifying = _name_identifying_words(name)
     vis = f" {_fold_visible(visible)} "
-    if identifying and not all(f" {word} " in vis for word in identifying):
+    if any(f" {word} " not in vis for word in identifying):
         return False
-    phrases = _grape_phrases_in(name)
-    if phrases:
-        return all(_grape_supported(phrase, visible) for phrase in phrases)
-    return bool(identifying)
+    tokens = _fold_visible(name).split()
+    for start, end, _canon in _phrase_spans(tokens):
+        if not _phrase_supported(" ".join(tokens[start:end]), visible):
+            return False
+    return True
 
 
 def _year_in_visible(year, visible: str) -> bool:
@@ -1089,12 +1134,15 @@ def normalize_winelist_read(data: dict | None) -> dict:
         wine["grape"] = grape
         wine["region"] = _blank_to_none(_winelist_text(wine.get("region")))
         wine["country"] = _blank_to_none(_winelist_text(wine.get("country")))
+        omitted_visible = (
+            "visible_text" not in raw or raw.get("visible_text") is None
+        )
         wine["visible_text"] = _winelist_text(wine.get("visible_text")) or None
         wt = _winelist_text(wine.get("wine_type")).upper()
         wine["wine_type"] = wt if wt in VALID_WINE_TYPES else None
         wine["vintage"] = _coerce_vintage(wine.get("vintage"))
         visible = wine.get("visible_text") or ""
-        if not visible:
+        if omitted_visible:
             logger.warning(
                 "winelist row omitted visible_text name=%r producer=%r",
                 name, producer,
@@ -1111,6 +1159,9 @@ def normalize_winelist_read(data: dict | None) -> dict:
                     wine["wine_type"] = "WH"
                 elif colour == "red":
                     wine["wine_type"] = "RE"
+        elif wine["wine_type"] == "RE":
+            if _style_type_from_text(name, producer=producer) == "RO":
+                wine["wine_type"] = "RO"
         if visible:
             if wine["vintage"] is not None and not _year_in_visible(
                 wine["vintage"], visible,
@@ -1122,11 +1173,15 @@ def normalize_winelist_read(data: dict | None) -> dict:
                     name = appellation or ""
                     wine["name"] = name
             cleaned = _strip_unsupported_grape_from_name(name, visible)
-            if cleaned != name and _name_only_repeats_producer(
-                cleaned, producer,
-            ):
-                cleaned = ""
             if cleaned != name:
+                leftover_ok = (
+                    bool(_name_identifying_words(cleaned))
+                    or bool(_phrase_spans(_fold_visible(cleaned).split()))
+                )
+                if not leftover_ok or _name_only_repeats_producer(
+                    cleaned, producer,
+                ):
+                    cleaned = ""
                 name = cleaned
                 wine["name"] = name
         inferred = _infer_legibility(

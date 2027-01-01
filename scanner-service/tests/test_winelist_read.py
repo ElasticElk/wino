@@ -16,12 +16,14 @@ from integrations.grok_vision import (
     GrokVisionAPI,
     WINELIST_MISSING_VISIBLE_CONFIDENCE,
     WINELIST_READABLE_CONFIDENCE,
+    _fold_visible,
     _loads_json_content,
     _normalize_winelist_pick,
     bind_winelist_recommendation,
     build_winelist_prompt,
     build_winelist_recommend_prompt,
     drop_unreadable_winelist_rows,
+    grape_style_vocabulary,
     normalize_winelist_read,
     readable_winelist_entries,
     reconcile_wine_type,
@@ -849,6 +851,10 @@ def test_sauv_blanc_and_sb_keep_sauvignon_blanc_readable():
         "HARBOR LIGHT SB", "Sauvignon Blanc",
         producer="Harbor Light", grape="Sauvignon Blanc",
     )
+    _assert_readable(
+        "HARBOR LIGHT S.B.", "Sauvignon Blanc",
+        producer="Harbor Light", grape="Sauvignon Blanc",
+    )
 
 
 def test_syrah_visible_keeps_shiraz_name_readable():
@@ -880,12 +886,12 @@ def test_sancerre_appellation_name_stays_readable():
     _assert_readable("STONEKILN SANCERRE", "Sancerre", producer="Stonekiln")
 
 
-def test_darenberg_apostrophe_and_pinotage_stay_readable():
+def test_dorvelle_apostrophe_and_pinotage_stay_readable():
     _assert_readable(
-        "D'ARENBERG CHENIN BLANC", "Chenin Blanc",
-        producer="d'Arenberg", grape="Chenin Blanc",
+        "D'ORVELLE CHENIN BLANC", "Chenin Blanc",
+        producer="d'Orvelle", grape="Chenin Blanc",
     )
-    _assert_readable("D'ARENBERG", "d'Arenberg", producer="d'Arenberg")
+    _assert_readable("D'ORVELLE", "d'Orvelle", producer="d'Orvelle")
     _assert_readable(
         "HARBOR LIGHT PINOTAGE", "Pinotage",
         producer="Harbor Light", grape="Pinotage",
@@ -915,6 +921,9 @@ def test_invented_grape_in_producer_plus_name_is_not_shown():
     cases = (
         ("NORTHRIDGE", "Northridge Cabernet Sauvignon", "Cabernet Sauvignon"),
         ("NORTHRIDGE", "Northridge Chenin Blanc", "Chenin Blanc"),
+        ("NORTHRIDGE", "Northridge Riesling", "Riesling"),
+        ("NORTHRIDGE", "Northridge Malbec", "Malbec"),
+        ("NORTHRIDGE", "Northridge Tempranillo", "Tempranillo"),
         ("NORTHRIDGE CHENIN BLANC", "Northridge Cabernet Sauvignon",
          "Cabernet Sauvignon"),
     )
@@ -931,11 +940,150 @@ def test_invented_grape_in_producer_plus_name_is_not_shown():
         })
         wine = data["wines"][0]
         shown = (wine.get("name") or "").casefold()
+        label = _wine_label(wine).casefold()
         assert wine["legibility"] == "partial", visible
         assert "cabernet" not in shown
         assert "sauvignon" not in shown
         if "CHENIN" not in visible:
             assert "chenin" not in shown
+        for token in _fold_visible(grape).split():
+            if token in _fold_visible(NORTHRIDGE).split():
+                continue
+            assert token not in shown
+            assert token not in label
+            assert token not in (wine.get("grape") or "").casefold()
+
+
+def _vocab_display(canon: str) -> str:
+    if len(canon) <= 3:
+        return canon.upper()
+    return " ".join(part.capitalize() for part in canon.split())
+
+
+@pytest.mark.parametrize("canon", grape_style_vocabulary())
+def test_printed_vocab_grape_stays_readable(canon):
+    display = _vocab_display(canon)
+    wine = _assert_readable(
+        f"NORTHRIDGE {canon.upper()}", display, grape=display,
+    )
+    shown = (wine.get("name") or "").casefold()
+    for token in canon.split():
+        assert token in shown
+    assert (wine.get("grape") or "").casefold() == display.casefold()
+
+
+@pytest.mark.parametrize("canon", grape_style_vocabulary())
+def test_unprinted_vocab_grape_is_never_displayed(canon):
+    display = _vocab_display(canon)
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": f"Northridge {display}",
+            "producer": NORTHRIDGE,
+            "grape": display,
+            "visible_text": "NORTHRIDGE",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    shown = (wine.get("name") or "").casefold()
+    grape_shown = (wine.get("grape") or "").casefold()
+    label = _wine_label(wine).casefold()
+    prod = set(_fold_visible(NORTHRIDGE).split())
+    for token in canon.split():
+        if token in prod:
+            continue
+        assert token not in shown, canon
+        assert token not in grape_shown, canon
+        assert token not in label, canon
+    assert wine["legibility"] != "readable" or all(
+        token in prod for token in canon.split()
+    )
+
+
+def test_smv_and_gsm_abbrev_or_expanded_stay_readable():
+    for visible, name in (
+        ("NORTHRIDGE SMV", "SMV"),
+        ("NORTHRIDGE SMV", "Shiraz Mourvedre Viognier"),
+        ("NORTHRIDGE SHIRAZ MOURVEDRE VIOGNIER", "SMV"),
+        ("NORTHRIDGE GSM", "GSM"),
+        ("NORTHRIDGE GSM", "Grenache Syrah Mourvedre"),
+        ("NORTHRIDGE GRENACHE SYRAH MOURVEDRE", "GSM"),
+    ):
+        wine = _assert_readable(visible, name, grape=name)
+        assert wine["grape"] == name
+
+
+def test_strip_one_grape_span_does_not_eat_another():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Cabernet Sauvignon Cabernet Franc",
+            "producer": "Harbor Light",
+            "grape": "Cabernet Sauvignon",
+            "visible_text": "HARBOR CABERNET FRANC",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    shown = wine.get("name") or ""
+    assert "Franc" in shown
+    assert "Sauvignon" not in shown
+    assert shown.casefold().count("cabernet") == 1
+
+
+def test_strip_tidies_trailing_separators():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Northridge Riesling -",
+            "producer": NORTHRIDGE,
+            "grape": "Riesling",
+            "visible_text": "NORTHRIDGE",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    shown = wine.get("name") or ""
+    assert not shown.endswith("-")
+    assert "/" not in shown
+    assert "riesling" not in shown.casefold()
+    assert wine["legibility"] == "partial"
+    assert "couldn't read the rest" in _wine_label(wine)
+    slash = normalize_winelist_read({
+        "wines": [{
+            "name": "Northridge / Riesling",
+            "producer": NORTHRIDGE,
+            "grape": "Riesling",
+            "visible_text": "NORTHRIDGE",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    leftover = slash["wines"][0].get("name") or ""
+    assert "/" not in leftover
+    assert "riesling" not in leftover.casefold()
+
+
+def test_obvious_rose_typed_red_is_corrected_to_ro():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Grenache Rosé",
+            "producer": "Harbor Light",
+            "grape": "Grenache",
+            "wine_type": "RE",
+            "visible_text": "HARBOR LIGHT GRENACHE ROSE",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    assert data["wines"][0]["wine_type"] == "RO"
+    assert reconcile_wine_type({
+        "name": "Grenache Rosé",
+        "producer": "Harbor Light",
+        "grape": "Grenache",
+        "wine_type": "RE",
+    })["wine_type"] == "RO"
 
 
 def test_producer_in_name_with_abbreviated_grape_stays_readable():
@@ -1715,6 +1863,21 @@ def test_omitted_visible_text_logs_a_warning(caplog):
             }],
         })
     assert "omitted visible_text" in caplog.text
+
+
+def test_empty_visible_text_does_not_log_omitted(caplog):
+    with caplog.at_level(logging.WARNING, logger="integrations.grok_vision"):
+        normalize_winelist_read({
+            "wines": [{
+                "name": "Chenin Blanc",
+                "producer": NORTHRIDGE,
+                "grape": "Chenin Blanc",
+                "visible_text": "",
+                "confidence": 0.9,
+                "legibility": "readable",
+            }],
+        })
+    assert "omitted visible_text" not in caplog.text
 
 
 def test_missing_visible_text_is_readable_only_with_high_confidence():
