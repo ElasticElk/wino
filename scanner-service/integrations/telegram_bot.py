@@ -1007,7 +1007,11 @@ def _parse_drink_by(val) -> str | None:
 
 
 def _as_money(value) -> float | None:
-    """A number we can store as Wine/StorageItem.price (max_digits=6)."""
+    """A number we can store as Wine/StorageItem.price (max_digits=6).
+
+    Out of range is rejected, not clamped to 9999.99 — a misread 50,000
+    must not replace a shelf tag with 9,999.99.
+    """
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, str):
@@ -1018,9 +1022,9 @@ def _as_money(value) -> float | None:
     if not isinstance(value, (int, float)):
         return None
     n = float(value)
-    if n < 0:
+    if n < 0 or n > 9999.99:
         return None
-    return round(min(n, 9999.99), 2)
+    return round(n, 2)
 
 
 def _paid_price(data: dict | None, scene: str | None = None) -> float | None:
@@ -6747,8 +6751,27 @@ class TelegramBotHandler:
             return
 
         if action == "wlc":
-            self._winelist_corrections.pop(str(query.message.chat_id), None)
-            await _safe_edit(query, "Cancelled.", reply_markup=None)
+            from integrations.telegram_nav import answer_already_done
+            chat_id = str(query.message.chat_id)
+            pending = self._winelist_corrections.get(chat_id)
+            tap_index = data.get("page")
+            tap_mid = getattr(query.message, "message_id", None)
+            matches = pending is not None
+            if matches and tap_index is not None and pending.get("index") != tap_index:
+                matches = False
+            prompt_id = pending.get("prompt_id") if pending else None
+            if (
+                matches
+                and isinstance(prompt_id, int)
+                and prompt_id != tap_mid
+            ):
+                matches = False
+            if matches:
+                self._winelist_corrections.pop(chat_id, None)
+                await _safe_edit(query, "Cancelled.", reply_markup=None)
+            else:
+                await answer_already_done(query)
+                await _safe_edit(query, "Already done", reply_markup=None)
             return
 
         if action == "howto":
@@ -10738,16 +10761,22 @@ class TelegramBotHandler:
             "time": time.time(),
         }
         from integrations.telegram_nav import CANCEL
-        await query.message.reply_text(
+        sent = await query.message.reply_text(
             f"\u2717 I had <b>#{index + 1}</b> as <b>{html.escape(wrong_name)}</b> "
             "\u2014 that's wrong.\n\n"
             "Send a closer photo of that bottle, or type the producer and name, "
             "and I'll look it up properly.",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton(CANCEL, callback_data=_cb("wlc")),
+                InlineKeyboardButton(
+                    CANCEL, callback_data=_cb("wlc", page=index),
+                ),
             ]]),
         )
+        pending = self._winelist_corrections.get(str(query.message.chat_id))
+        mid = getattr(sent, "message_id", None)
+        if pending is not None and isinstance(mid, int):
+            pending["prompt_id"] = mid
 
     async def _finish_winelist_correction(self, update, entry: dict, old_name: str):
         pending = self._winelist_corrections.pop(str(update.effective_chat.id), None)
@@ -11114,15 +11143,18 @@ class TelegramBotHandler:
             return True
         rec = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else None
         try:
-            api.update_intent(intent_id, {
+            result = api.update_intent(intent_id, {
                 "wines": _winelist_intent_wines(data),
                 "recommendation": rec,
                 "corrections": corrections,
             })
-            return True
         except Exception as e:
             logger.warning("[taste] winelist correction intent failed: %s", e)
             return False
+        if not result:
+            logger.warning("[taste] winelist correction intent empty")
+            return False
+        return True
 
     def _sweep_winelists(self):
         """Drop read lists past their TTL — they hold a full parsed menu."""
