@@ -615,6 +615,7 @@ async def lifespan(app: FastAPI):
             bot_handler.set_identity_callback(grok.read_label_identity)
             bot_handler.set_winelist_callback(grok.analyse_wine_list)
             bot_handler.set_winelist_pick_why_callback(grok.pick_why)
+            bot_handler.set_winelist_recommend_callback(grok.recommend_from_winelist)
             bot_handler.set_identify_callback(grok.identify_wine_from_hint)
             bot_handler.set_correct_callback(grok.parse_wine_correction)
             bot_handler.set_label_analyse_callback(grok.analyse_label)

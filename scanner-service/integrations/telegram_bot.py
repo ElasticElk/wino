@@ -36,7 +36,11 @@ from telegram.ext import (
 
 from integrations.card_store import CardStore, StoreError
 from integrations.cellar_facts import fold as _fold_stock, resolve_storage
-from integrations.grok_vision import wine_fields_consistent
+from integrations.grok_vision import (
+    bind_winelist_recommendation,
+    readable_winelist_entries,
+    reconcile_wine_type,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2447,12 +2451,12 @@ def build_cellar_summary(wines: list[dict], limit: int = 40) -> str:
 
 
 def _wine_label(w: dict) -> str:
-    """Name plus vintage, without doubling it up.
+    """Producer plus name plus vintage, without doubling either up.
 
-    Wine-list entries are usually printed "Producer Cuvee 2022", so appending
-    the parsed vintage again gives "... 2022 2022". A partial read (producer
-    only, or the model marked it partial) is shown honestly rather than as a
-    invented cuvée.
+    The vision prompt stores `name` as the printed cuvée (or the grape when
+    there is no cuvée). Rendering only `name` made two producer+grape bottles
+    both show as "Chenin Blanc". A partial read (producer only, or the model
+    marked it partial) is shown honestly rather than as an invented cuvée.
     """
     name = (w.get("name") or "").strip()
     producer = (w.get("producer") or "").strip()
@@ -2463,9 +2467,15 @@ def _wine_label(w: dict) -> str:
     if partial:
         shown = producer or name or "This bottle"
         return f"{shown} \u2014 couldn't read the rest"
-    if vintage and name and str(vintage) not in name:
-        return f"{name} {vintage}"
-    return name
+    shown = name
+    if producer and name:
+        if producer.casefold() not in name.casefold():
+            shown = f"{producer} {name}"
+    elif producer:
+        shown = producer
+    if vintage and shown and str(vintage) not in shown:
+        shown = f"{shown} {vintage}"
+    return shown
 
 
 # Grape and style words describe a wine rather than identify it. Left in, any
@@ -2512,6 +2522,11 @@ def mark_owned_wines(data: dict, cellar: list[dict]) -> int:
 
     hits = 0
     for entry in data.get("wines") or []:
+        if (entry.get("legibility") or "").lower() == "partial":
+            entry["already_owned"] = False
+            continue
+        if not (entry.get("name") or "").strip():
+            continue
         entry_words = _norm_words(f"{entry.get('name', '')} {entry.get('producer', '')}")
         if not entry_words:
             continue
@@ -2603,8 +2618,11 @@ def _pick_wine(data: dict, wines: list | None = None) -> dict | None:
         return bool((wine.get("name") or "").strip())
 
     idx = rec.get("index")
-    if isinstance(idx, int) and 0 <= idx < len(wines) and _ok(wines[idx]):
-        return wines[idx]
+    if isinstance(idx, int):
+        if 0 <= idx < len(wines) and _ok(wines[idx]):
+            return wines[idx]
+        return None
+    # Legacy records without an index match by name.
     name = (rec.get("name") or "").strip().lower()
     if not name:
         return None
@@ -2661,11 +2679,13 @@ def _winelist_index(wines: list, wine: dict | None) -> int | None:
 
 
 def _is_pick(w: dict, pick: dict | None) -> bool:
-    if not pick:
-        return False
-    if w is pick:
-        return True
-    return (w.get("name") or "").lower() == (pick.get("name") or "").lower()
+    """True when w is the chosen object. Compare by identity, never by name.
+
+    Two producer+grape bottles can share a name and must not both get a star.
+    `_pick_wine` already resolved the rec by index (or, for a legacy record
+    with no index, by name) to that object.
+    """
+    return pick is not None and w is pick
 
 
 def _winelist_intent_wines(data: dict) -> list:
@@ -2675,7 +2695,8 @@ def _winelist_intent_wines(data: dict) -> list:
         rows.append({
             "name": (wine.get("name") or "")[:120],
             "producer": (wine.get("producer") or "")[:80],
-            "country": (wine.get("country") or "")[:8],
+            "country": (wine.get("country") or "")[:16],
+            "visible_text": (wine.get("visible_text") or "")[:4000],
             "grape": (wine.get("grape") or wine.get("grape_variety") or "")[:80],
             "region": (wine.get("region") or "")[:80],
             "vintage": wine.get("vintage"),
@@ -2763,11 +2784,10 @@ def build_winelist_view(data: dict, page: int = 0,
     if not wines:
         unread = _winelist_unreadable(data)
         if unread:
-            n = f"{unread} bottle" if unread == 1 else f"{unread} bottles"
+            n = f"{unread} wine" if unread == 1 else f"{unread} wines"
             return (
                 f"\U0001F4CB I could see {n} but couldn't read them.\n\n"
-                "Try a closer, straighter shot with the names in focus — or "
-                "type a producer and name and I'll look it up.",
+                "Try a closer, straighter shot with the names in focus.",
                 InlineKeyboardMarkup([]),
             )
         return (
@@ -2815,13 +2835,12 @@ def _build_winelist_pick(data, wines, chosen, pick, currency, scene,
         )
         if price:
             lines.append(f"   \U0001F4B7 {price}")
-    elif not any(
-        (w.get("legibility") or "readable") == "readable" and (w.get("name") or "").strip()
-        for w in wines
-    ):
+    elif readable_winelist_entries(data):
+        lines.append("\nI couldn't choose a pick this time.")
+    else:
         lines.append(
             "\nI couldn't read any of these well enough to recommend one. "
-            "A closer photo of a bottle, or type the name, and I'll look it up."
+            "Tap Wrong under a row, or send a closer photo."
         )
 
     alternates = _alternate_wines(data, wines, chosen)
@@ -2838,7 +2857,14 @@ def _build_winelist_pick(data, wines, chosen, pick, currency, scene,
             dash = f" — {note}" if note else ""
             lines.append(f"{emoji} <b>{_wine_label(w)}</b>{dash}{tail}")
 
-    owned = [w.get("name") for w in wines if w.get("already_owned")]
+    owned = []
+    for w in wines:
+        if not w.get("already_owned"):
+            continue
+        label = _wine_label(w)
+        if not label or "couldn't read" in label:
+            continue
+        owned.append(label)
     if owned:
         lines.append(
             f"\n\U0001F3E0 You already own {', '.join(owned[:3])} — "
@@ -2934,7 +2960,8 @@ def _build_winelist_detail(data, wines, index, currency, scene,
     )
     if price:
         lines.append(f"\n\U0001F4B7 {price}")
-    if w.get("already_owned"):
+    owned_label = _wine_label(w)
+    if w.get("already_owned") and owned_label and "couldn't read" not in owned_label:
         lines.append("\n\U0001F3E0 Already in the cellar.")
     lines.append("\n<i>Wrong bottle? Tell me what it actually is.</i>")
 
@@ -2988,14 +3015,19 @@ def list_entry_from_cellar(wine: dict) -> dict:
     raw = (wine.get("comment") or "").strip()
     note = raw.split(". ")[0] if raw else ""
     grapes = wine.get("grapes") if isinstance(wine.get("grapes"), list) else []
-    grape = wine.get("grape") or (grapes[0] if grapes else "") or ""
+    grape = (
+        wine.get("grape")
+        or wine.get("grape_variety")
+        or (grapes[0] if grapes else "")
+        or ""
+    )
     return {
         "name": wine.get("name") or "Unknown",
         "producer": wine.get("producer") or "",
         "vintage": wine.get("vintage"),
         "wine_type": wine.get("wine_type") or "",
         "grape": grape,
-        "region": wine.get("region") or "",
+        "region": wine.get("region") or wine.get("region_name") or "",
         "country": wine.get("country") or "",
         "category": wine.get("category") or "",
         "note": _clip(note, 110),
@@ -3009,11 +3041,19 @@ def list_entry_from_cellar(wine: dict) -> dict:
     }
 
 
+_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
+
+def _strip_year(name: str) -> str:
+    return _YEAR_RE.sub("", name).strip()
+
+
 def _names_match_pick(wine: dict, rec_name: str, extra: str = "") -> bool:
     """True if the recommendation is pointing at this bottle.
 
     Grok's pick name and the list label often disagree about vintage, so
-    matching only the correction's display label misses the retarget.
+    matching only the correction's display label misses the retarget. Years
+    are ignored; "X Cellars" still does not match "X Cellars Sunfall".
     """
     rec_name = (rec_name or "").strip().lower()
     if not rec_name:
@@ -3026,7 +3066,8 @@ def _names_match_pick(wine: dict, rec_name: str, extra: str = "") -> bool:
     aliases.discard("")
     if rec_name in aliases:
         return True
-    return any(rec_name in alias or alias in rec_name for alias in aliases if len(alias) >= 8)
+    rec_core = _strip_year(rec_name)
+    return any(rec_core and rec_core == _strip_year(alias) for alias in aliases)
 
 
 def apply_winelist_correction(data: dict, index: int, entry: dict, old_name: str = "") -> bool:
@@ -3044,12 +3085,12 @@ def apply_winelist_correction(data: dict, index: int, entry: dict, old_name: str
     rec = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else None
     was_pick = False
     if rec:
-        if rec.get("index") == index:
-            was_pick = True
+        rec_idx = rec.get("index")
+        if isinstance(rec_idx, int):
+            was_pick = rec_idx == index
         else:
             was_pick = _names_match_pick(old, rec.get("name") or "", old_name)
-    if entry.get("list_price") is None and isinstance(old.get("list_price"), (int, float)):
-        entry["list_price"] = old["list_price"]
+    entry["list_price"] = _kept_list_price(data, old, entry)
     entry.setdefault("legibility", "readable")
     wines[index] = entry
     if was_pick and rec is not None:
@@ -3061,15 +3102,37 @@ def apply_winelist_correction(data: dict, index: int, entry: dict, old_name: str
         for i, alt in enumerate(alts):
             if isinstance(alt, int):
                 continue
-            if isinstance(alt, str) and _names_match_pick(old, alt, old_name):
+            if isinstance(alt, dict):
+                alt_idx = alt.get("index")
+                if isinstance(alt_idx, int):
+                    if alt_idx == index:
+                        alt["name"] = entry.get("name") or alt.get("name")
+                    continue
+                if _names_match_pick(old, alt.get("name") or "", old_name):
+                    alt["name"] = entry.get("name") or alt.get("name")
+                    alt["index"] = index
+            elif isinstance(alt, str) and _names_match_pick(old, alt, old_name):
                 alts[i] = index
-            elif isinstance(alt, dict) and (
-                alt.get("index") == index
-                or _names_match_pick(old, alt.get("name") or "", old_name)
-            ):
-                alt["name"] = entry.get("name") or alt.get("name")
-                alt["index"] = index
     return True
+
+
+def _kept_list_price(data: dict, old: dict, entry: dict):
+    """Keep the original slot price unless the new one matches currency and range."""
+    new_price = _as_money(entry.get("list_price"))
+    old_price = old.get("list_price")
+    old_cur = (
+        (old.get("list_price_currency") or data.get("currency") or "")
+        .strip().upper()
+    )
+    new_cur = (
+        (entry.get("list_price_currency") or data.get("currency") or "")
+        .strip().upper()
+    )
+    if new_price is not None and old_cur and new_cur == old_cur:
+        return new_price
+    if isinstance(old_price, (int, float)):
+        return old_price
+    return new_price
 
 
 class BrowseSession:
@@ -3596,6 +3659,7 @@ class TelegramBotHandler:
         self._label_fast_refs = True
         self._winelist_callback = None
         self._winelist_pick_why = None
+        self._winelist_recommend = None
         self._identify_callback = None
         self._correct_callback = None
         self._label_analyse = None
@@ -3683,6 +3747,11 @@ class TelegramBotHandler:
         """Rewrite the pick reason after a list correction.
         Called with (wine_dict, cellar_summary). Returns a sentence or None."""
         self._winelist_pick_why = callback
+
+    def set_winelist_recommend_callback(self, callback: Callable):
+        """Text-only pick from an already-read list.
+        Called with (data, cellar_summary). Returns a rec payload or None."""
+        self._winelist_recommend = callback
 
     def set_identify_callback(self, callback: Callable):
         """Set the callback that identifies one wine from a typed name.
@@ -6675,6 +6744,11 @@ class TelegramBotHandler:
 
         if action == "wlf":
             await self._start_winelist_correction(query, data.get("page", 0))
+            return
+
+        if action == "wlc":
+            self._winelist_corrections.pop(str(query.message.chat_id), None)
+            await _safe_edit(query, "Cancelled.", reply_markup=None)
             return
 
         if action == "howto":
@@ -10663,11 +10737,16 @@ class TelegramBotHandler:
             "wrong_name": wrong_name,
             "time": time.time(),
         }
+        from integrations.telegram_nav import CANCEL
         await query.message.reply_text(
-            f"\u2717 I had <b>#{index + 1}</b> as <b>{wrong_name}</b> — that's wrong.\n\n"
+            f"\u2717 I had <b>#{index + 1}</b> as <b>{html.escape(wrong_name)}</b> "
+            "\u2014 that's wrong.\n\n"
             "Send a closer photo of that bottle, or type the producer and name, "
             "and I'll look it up properly.",
             parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(CANCEL, callback_data=_cb("wlc")),
+            ]]),
         )
 
     async def _finish_winelist_correction(self, update, entry: dict, old_name: str):
@@ -10683,7 +10762,7 @@ class TelegramBotHandler:
         apply_winelist_correction(
             list_entry["data"], pending["index"], entry, old_name,
         )
-        api = self._get_api(update)
+        api = list_entry.get("api") or self._get_api(update)
         try:
             cellar = api.list_all_wines()
         except Exception:
@@ -10696,6 +10775,9 @@ class TelegramBotHandler:
             why = await self._winelist_pick_why_for(api, entry)
             if why:
                 rec["why"] = why
+        elif rec is None and readable_winelist_entries(list_entry["data"]):
+            rec_payload = await self._winelist_recommend_for(api, list_entry["data"])
+            bind_winelist_recommendation(list_entry["data"], rec_payload)
         photo = list_entry.get("photo")
         wines = list_entry["data"].get("wines") or []
         new_label = _wine_label(entry)
@@ -10705,11 +10787,13 @@ class TelegramBotHandler:
             pending.get("wrong_name"),
             new_label,
         )
-        self._record_winelist_correction(
+        saved = self._record_winelist_correction(
             api, list_entry, pending["index"],
             pending.get("wrong_name") or "", new_label,
         )
         banner = f"Updated #{pending['index'] + 1} to <b>{html.escape(new_label)}</b>."
+        if not saved:
+            banner += "\nCouldn't save that to the cellar — the list here is still updated."
         bot = update.get_bot()
         chat_id, _, _msg_id = pending["list_key"].partition(":")
         intent_id = list_entry.get("intent_id")
@@ -10719,7 +10803,7 @@ class TelegramBotHandler:
             bot, chat_id, list_entry["data"], photo=photo, banner=banner,
             show_all=not compact,
             page=pending["index"] // WINELIST_PER_PAGE,
-            intent_id=intent_id,
+            intent_id=intent_id, api=api,
         )
 
     async def _maybe_correct_winelist_photo(self, update, photo_data: bytes) -> bool:
@@ -10760,12 +10844,7 @@ class TelegramBotHandler:
             )
             return True
         entry = list_entry_from_label(data, currency)
-        if not wine_fields_consistent(entry):
-            await status.edit_text(
-                "That doesn't line up — the grape and colour don't match. "
-                "Try the producer and name again, or send a closer photo."
-            )
-            return True
+        reconcile_wine_type(entry)
         await status.delete()
         await self._finish_winelist_correction(
             update, entry, pending["wrong_name"],
@@ -10781,7 +10860,8 @@ class TelegramBotHandler:
                 "Give me a bit more — producer and name, or a closer photo."
             )
             return True
-        api = self._get_api(update)
+        list_entry = self._winelists.get(pending.get("list_key"))
+        api = (list_entry or {}).get("api") or self._get_api(update)
         status = await update.message.reply_text("Looking that up\u2026")
         try:
             hits = api.search_wines(text)
@@ -10789,9 +10869,11 @@ class TelegramBotHandler:
             logger.warning(f"[winelist] cellar search for correction failed: {e}")
             hits = []
         if len(hits) == 1:
+            entry = list_entry_from_cellar(hits[0])
+            reconcile_wine_type(entry)
             await status.delete()
             await self._finish_winelist_correction(
-                update, list_entry_from_cellar(hits[0]), pending["wrong_name"],
+                update, entry, pending["wrong_name"],
             )
             return True
         if len(hits) > 1:
@@ -10821,12 +10903,7 @@ class TelegramBotHandler:
             )
             return True
         entry = list_entry_from_label(data, currency)
-        if not wine_fields_consistent(entry):
-            await status.edit_text(
-                "That doesn't line up — the grape and colour don't match. "
-                "Try the producer and name again, or send a closer photo."
-            )
-            return True
+        reconcile_wine_type(entry)
         await status.delete()
         await self._finish_winelist_correction(
             update, entry, pending["wrong_name"],
@@ -10850,7 +10927,7 @@ class TelegramBotHandler:
 
     async def _send_winelist(self, bot, chat_id, data: dict, *, photo=None,
                              banner: str = "", page: int = 0, show_all: bool = False,
-                             intent_id=None):
+                             intent_id=None, api=None):
         """Post a fresh list card at the bottom of the chat and cache it."""
         text, keyboard = build_winelist_view(data, page=page, show_all=show_all)
         if banner:
@@ -10863,7 +10940,7 @@ class TelegramBotHandler:
         )
         self._winelists[f"{chat_id}:{msg.message_id}"] = {
             "data": data, "time": time.time(), "photo": photo,
-            "intent_id": intent_id,
+            "intent_id": intent_id, "api": api,
         }
         self._sweep_winelists()
         return msg
@@ -10921,15 +10998,20 @@ class TelegramBotHandler:
         if owned_hits:
             logger.info(f"[winelist] {owned_hits} wine(s) already owned")
         logger.info(
-            "[winelist] scene=%s unreadable=%s",
+            "[winelist] scene=%s unreadable=%s pick_failed=%s",
             _scene(data), data.get("unreadable_count") or 0,
+            bool(data.get("pick_failed")),
         )
         for i, wine in enumerate(data.get("wines") or []):
             logger.info(
-                "[winelist] #%s name=%r producer=%r legibility=%s confidence=%s",
+                "[winelist] #%s name=%r producer=%r grape=%r vintage=%r "
+                "price=%r legibility=%s confidence=%s",
                 i + 1,
                 wine.get("name") or "",
                 wine.get("producer") or "",
+                wine.get("grape") or "",
+                wine.get("vintage"),
+                wine.get("list_price"),
                 wine.get("legibility"),
                 wine.get("confidence"),
             )
@@ -10958,12 +11040,40 @@ class TelegramBotHandler:
         key = f"{status_msg.chat_id}:{status_msg.message_id}"
         self._winelists[key] = {
             "data": data, "time": time.time(), "photo": photo_data,
-            "intent_id": intent_id,
+            "intent_id": intent_id, "api": api,
         }
         self._sweep_winelists()
 
         text, keyboard = build_winelist_view(data)
         await status_msg.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
+
+    async def _winelist_summary_for(self, api) -> str:
+        try:
+            loop = asyncio.get_running_loop()
+            taste = await loop.run_in_executor(None, api.get_taste)
+            if taste and taste.get("summary"):
+                return taste["summary"]
+        except Exception as e:
+            logger.warning("[taste] could not load snapshot for winelist: %s", e)
+        try:
+            cellar = api.list_all_wines()
+        except Exception:
+            cellar = []
+        return build_cellar_summary(cellar)
+
+    async def _winelist_recommend_for(self, api, data: dict) -> dict | None:
+        if not self._winelist_recommend:
+            return None
+        summary = await self._winelist_summary_for(api)
+        try:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                None,
+                functools.partial(self._winelist_recommend, data, summary),
+            )
+        except Exception as e:
+            logger.error("[winelist] recommend-after-correction failed: %s", e)
+            return None
 
     async def _winelist_pick_why_for(self, api, wine: dict) -> str | None:
         if not self._winelist_pick_why:
@@ -10993,7 +11103,7 @@ class TelegramBotHandler:
             return None
 
     def _record_winelist_correction(self, api, list_entry: dict, index: int,
-                                    old_name: str, new_name: str) -> None:
+                                    old_name: str, new_name: str) -> bool:
         data = list_entry.get("data") or {}
         corrections = data.setdefault("corrections", [])
         corrections.append({
@@ -11001,7 +11111,7 @@ class TelegramBotHandler:
         })
         intent_id = list_entry.get("intent_id")
         if not intent_id:
-            return
+            return True
         rec = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else None
         try:
             api.update_intent(intent_id, {
@@ -11009,8 +11119,10 @@ class TelegramBotHandler:
                 "recommendation": rec,
                 "corrections": corrections,
             })
+            return True
         except Exception as e:
             logger.warning("[taste] winelist correction intent failed: %s", e)
+            return False
 
     def _sweep_winelists(self):
         """Drop read lists past their TTL — they hold a full parsed menu."""

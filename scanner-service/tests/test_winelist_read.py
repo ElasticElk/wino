@@ -13,19 +13,27 @@ import requests
 
 from integrations.grok_vision import (
     GrokVisionAPI,
+    WINELIST_READABLE_CONFIDENCE,
+    _normalize_winelist_pick,
     bind_winelist_recommendation,
     build_winelist_prompt,
     build_winelist_recommend_prompt,
     drop_unreadable_winelist_rows,
     normalize_winelist_read,
     readable_winelist_entries,
+    reconcile_wine_type,
     wine_fields_consistent,
 )
 from integrations.telegram_bot import (
     TelegramBotHandler,
+    _cb,
+    _is_pick,
+    _wine_label,
     apply_winelist_correction,
     build_winelist_view,
+    list_entry_from_cellar,
     list_entry_from_label,
+    mark_owned_wines,
 )
 from integrations.telegram_nav import is_confirm
 
@@ -90,6 +98,9 @@ def test_read_prompt_has_no_taste_and_nulls_unseen_fields():
     assert "Do not recommend" in prompt
     assert "Do not use anyone's taste" in prompt
     assert "Never infer grape" in prompt
+    assert "missing vintage alone never makes a wine partial" in prompt.lower()
+    assert "15–20 words" in prompt or "15-20 word" in prompt
+    assert "two sentences" in prompt
     assert '"vintage": null' in prompt
     assert '"grape": null' in prompt
     assert "legibility" in prompt
@@ -113,7 +124,7 @@ def test_all_unreadable_bottles_are_counted_in_the_empty_card():
         "wines": [], "recommendation": None, "unreadable_count": 3,
         "scene": "shelf",
     })
-    assert "3 bottles" in text
+    assert "3 wines" in text
     assert "couldn't read them" in text
     assert not keyboard.inline_keyboard
 
@@ -127,6 +138,7 @@ def test_partial_producer_shows_couldnt_read_and_is_not_the_pick():
     }
     text, keyboard = build_winelist_view(data)
     assert f"{NORTHRIDGE} — couldn't read the rest" in text
+    assert "I couldn't choose a pick this time" in text
     assert "couldn't read any of these well enough to recommend" not in text.lower()
     labels = [b.text for row in keyboard.inline_keyboard for b in row]
     assert any("couldn't read the rest" in x for x in labels)
@@ -146,7 +158,7 @@ def test_partial_producer_shows_couldnt_read_and_is_not_the_pick():
     assert keyboard.inline_keyboard  # Wrong still sits on the partial row
 
 
-def test_normalize_drops_a_sneaked_in_pick_and_does_not_invent_a_name():
+def test_producer_plus_grape_is_readable_with_grape_as_name():
     raw = {
         "scene": "shelf",
         "wines": [
@@ -156,7 +168,9 @@ def test_normalize_drops_a_sneaked_in_pick_and_does_not_invent_a_name():
                 "vintage": 2022,
                 "grape": "Cabernet Sauvignon",
                 "wine_type": "RE",
-                "note": "Ripe cassis.",
+                "visible_text": "NORTHRIDGE CABERNET SAUVIGNON 2022",
+                "confidence": 0.85,
+                "note": "Ripe cassis on a dry finish.",
                 "retail_price": 20,
             }
         ],
@@ -166,12 +180,52 @@ def test_normalize_drops_a_sneaked_in_pick_and_does_not_invent_a_name():
     }
     data = normalize_winelist_read(raw)
     wine = data["wines"][0]
-    assert wine["legibility"] == "partial"
-    assert wine["name"] == ""
-    assert wine["note"] is None
-    assert wine["retail_price"] is None
+    assert wine["legibility"] == "readable"
+    assert wine["name"] == "Cabernet Sauvignon"
+    assert wine["grape"] == "Cabernet Sauvignon"
+    assert wine["vintage"] == 2022
+    assert wine["note"] == "Ripe cassis on a dry finish."
     assert data["recommendation"] is None
     assert data["alternates"] == []
+    assert readable_winelist_entries(data)[0][1] is wine
+
+
+def test_sneaked_in_pick_is_dropped_even_when_the_row_is_readable():
+    raw = {
+        "scene": "shelf",
+        "wines": [{
+            "name": "",
+            "producer": NORTHRIDGE,
+            "vintage": 2022,
+            "grape": "Cabernet Sauvignon",
+            "wine_type": "RE",
+            "note": "Ripe cassis.",
+            "retail_price": 20,
+        }],
+        "recommendation": {"name": "Northridge Cellars Cabernet Sauvignon",
+                           "why": "Matches their reds."},
+        "alternates": ["Northridge Cellars Cabernet Sauvignon"],
+    }
+    data = normalize_winelist_read(raw)
+    wine = data["wines"][0]
+    # No visible_text: producer+grape is still identifying.
+    assert wine["legibility"] == "readable"
+    assert wine["name"] == "Cabernet Sauvignon"
+    assert data["recommendation"] is None
+    assert data["alternates"] == []
+
+
+def test_producer_without_grape_or_cuvee_is_partial():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "", "producer": NORTHRIDGE, "confidence": 0.4,
+        }],
+    })
+    wine = data["wines"][0]
+    assert wine["legibility"] == "partial"
+    assert wine["name"] == ""
+    assert wine["grape"] is None
+    assert wine["vintage"] is None
     assert readable_winelist_entries(data) == []
 
 
@@ -262,10 +316,15 @@ def test_taste_does_not_change_identification():
     assert SUNFALL not in json.dumps(data["wines"])
 
 
-def _completions(body, status=200):
+def _completions(body, status=200, finish_reason="stop"):
     resp = MagicMock()
     resp.status_code = status
-    resp.json.return_value = {"choices": [{"message": {"content": json.dumps(body)}}]}
+    resp.json.return_value = {
+        "choices": [{
+            "message": {"content": json.dumps(body)},
+            "finish_reason": finish_reason,
+        }],
+    }
     if status >= 400:
         resp.raise_for_status.side_effect = requests.HTTPError(response=resp)
     return resp
@@ -319,6 +378,34 @@ def test_inconsistent_chenin_typed_as_red_is_rejected():
     assert wine_fields_consistent({
         "name": STONEKILN, "grape": "Chardonnay", "wine_type": "SP",
     })
+    assert wine_fields_consistent({
+        "name": "Coastal Grenache Blanc", "grape": "Grenache Blanc",
+        "wine_type": "WH",
+    })
+    assert wine_fields_consistent({
+        "name": "Coastal Cabernet Blanc", "grape": "Cabernet Blanc",
+        "wine_type": "WH",
+    })
+    assert wine_fields_consistent({
+        "name": "Syrah Viognier", "grape": "Syrah/Viognier", "wine_type": "RE",
+    })
+    assert wine_fields_consistent({
+        "name": "Chenin Cabernet", "grape": "Chenin/Cabernet", "wine_type": "RE",
+    })
+    assert wine_fields_consistent({
+        "name": "Red Muscat", "grape": "Muscat", "wine_type": "RE",
+    })
+    assert wine_fields_consistent({
+        "name": "Muscat", "grape": "Muscat", "wine_type": "WH",
+    })
+
+
+def test_reconcile_corrects_type_instead_of_rejecting():
+    entry = {"name": OLD_WALL, "grape": "Chenin Blanc", "wine_type": "RE"}
+    assert not wine_fields_consistent(entry)
+    reconcile_wine_type(entry)
+    assert entry["wine_type"] == "WH"
+    assert wine_fields_consistent(entry)
 
 
 def test_correcting_the_pick_clears_the_stale_reason():
@@ -461,30 +548,41 @@ async def test_finish_correction_regenerates_pick_why_and_updates_intent():
 
 
 @pytest.mark.asyncio
-async def test_typed_correction_rejects_inconsistent_type():
+async def test_typed_correction_corrects_type_instead_of_rejecting():
     api = MagicMock()
     api.search_wines.return_value = []
+    api.list_all_wines.return_value = []
+    api.get_taste.return_value = {}
     handler = _handler(api)
+    data = {
+        "wines": [_readable(SUNFALL, grape="Cabernet Sauvignon", wine_type="RE")],
+        "recommendation": {"index": 0, "name": SUNFALL, "why": "A red."},
+        "alternates": [],
+        "corrections": [],
+    }
     handler._winelist_corrections["4242"] = {
         "list_key": "4242:7", "index": 0, "wrong_name": SUNFALL, "time": time.time(),
     }
     handler._winelists["4242:7"] = {
-        "data": {"wines": [_readable(SUNFALL, grape="Cabernet Sauvignon",
-                                     wine_type="RE")]},
-        "time": time.time(),
+        "data": data, "time": time.time(), "api": api,
     }
     handler.set_identify_callback(lambda *a, **k: {
         "name": OLD_WALL, "producer": NORTHRIDGE,
         "grape_variety": "Chenin Blanc", "wine_type": "RE",
     })
+    bot = MagicMock()
+    bot.edit_message_text = AsyncMock()
+    bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=11))
     update = MagicMock()
     update.effective_chat.id = 4242
+    update.get_bot.return_value = bot
     status = AsyncMock()
     update.message.reply_text = AsyncMock(return_value=status)
 
     assert await handler._maybe_correct_winelist_text(update, OLD_WALL) is True
-    assert "don't match" in status.edit_text.call_args.args[0]
-    assert handler._correction_for(4242) is not None  # still pending
+    assert data["wines"][0]["wine_type"] == "WH"
+    assert data["wines"][0]["grape"] == "Chenin Blanc"
+    assert handler._correction_for(4242) is None
 
 
 @pytest.mark.asyncio
@@ -558,10 +656,638 @@ async def test_handle_wine_list_stores_legibility_on_the_intent():
     assert payload["unreadable_count"] == 1
     assert payload["wines"][0]["legibility"] == "readable"
     assert payload["wines"][1]["legibility"] == "partial"
+    assert "visible_text" in payload["wines"][0]
     assert payload["corrections"] == []
     cached = handler._winelists["4242:5"]
     assert cached["intent_id"] == 4
+    assert cached["api"] is api
     text = status.edit_text.call_args.args[0]
     assert "I'd go for" in text
     assert f"{NORTHRIDGE} — couldn't read the rest" in text
     assert "too blurred to read" in text
+
+
+def test_card_renders_producer_plus_name_and_stars_by_index_only():
+    wines = [
+        _readable("Chenin Blanc", producer="Northridge Cellars"),
+        _readable("Chenin Blanc", producer="Stonekiln"),
+    ]
+    data = {
+        "scene": "shelf",
+        "wines": wines,
+        "recommendation": {"index": 1, "name": "Chenin Blanc", "why": "Dry."},
+        "alternates": [0],
+    }
+    assert "Northridge Cellars" in _wine_label(wines[0])
+    assert "Stonekiln" in _wine_label(wines[1])
+    assert _wine_label(wines[0]) != _wine_label(wines[1])
+    text, keyboard = build_winelist_view(data)
+    assert "I'd go for: Stonekiln Chenin Blanc" in text
+    assert "Northridge Cellars Chenin Blanc" in text
+    labels = [b.text for row in keyboard.inline_keyboard for b in row]
+    starred = [x for x in labels if "⭐" in x or "\u2B50" in x]
+    assert len(starred) == 1
+    assert "Stonekiln" in starred[0]
+    assert _is_pick(wines[1], wines[1])
+    assert not _is_pick(wines[0], wines[1])
+
+
+def test_wine_label_does_not_repeat_producer_already_in_the_name():
+    assert _wine_label(_readable(OLD_WALL)) == f"{OLD_WALL} 2021"
+
+
+def test_correcting_a_duplicate_name_does_not_move_the_pick():
+    data = {
+        "wines": [
+            _readable("Chenin Blanc", producer="Northridge Cellars"),
+            _readable("Chenin Blanc", producer="Stonekiln"),
+        ],
+        "recommendation": {"index": 1, "name": "Chenin Blanc", "why": "Dry."},
+        "alternates": [0],
+        "currency": "ZAR",
+    }
+    entry = list_entry_from_label({
+        "name": HARBOR, "producer": "Harbor Light",
+        "vintage": 2019, "wine_type": "RE", "grape_variety": "Pinotage",
+    })
+    assert apply_winelist_correction(data, 0, entry, "Chenin Blanc")
+    assert data["recommendation"]["index"] == 1
+    assert data["recommendation"]["name"] == "Chenin Blanc"
+    assert data["recommendation"]["why"] == "Dry."
+    assert data["alternates"] == [0]
+    assert data["wines"][0]["name"] == HARBOR
+
+
+def test_contained_names_do_not_retarget_the_pick():
+    short = "X Cellars"
+    long = "X Cellars Sunfall"
+    data = {
+        "wines": [
+            _readable(short, producer="X Cellars", grape="Chenin Blanc"),
+            _readable(long, producer="X Cellars", grape="Cabernet Sauvignon",
+                      wine_type="RE"),
+        ],
+        "recommendation": {"index": 0, "name": short, "why": "Chenin."},
+        "alternates": [{"index": 1, "name": long}],
+        "currency": "ZAR",
+    }
+    entry = list_entry_from_label({
+        "name": HARBOR, "producer": "Harbor Light",
+        "vintage": 2019, "wine_type": "RE", "grape_variety": "Pinotage",
+    })
+    assert apply_winelist_correction(data, 1, entry, long)
+    assert data["recommendation"]["index"] == 0
+    assert data["recommendation"]["name"] == short
+    assert data["alternates"][0]["index"] == 1
+    assert data["alternates"][0]["name"] == HARBOR
+
+
+def test_legacy_name_match_only_when_index_is_missing():
+    data = {
+        "wines": [_readable(OLD_WALL), _readable(STONEKILN, producer="Stonekiln",
+                                                 grape="Chardonnay", wine_type="SP")],
+        "recommendation": {"name": OLD_WALL, "why": "Chenin."},
+        "alternates": [OLD_WALL],
+    }
+    entry = list_entry_from_label({
+        "name": HARBOR, "producer": "Harbor Light",
+        "vintage": 2019, "wine_type": "RE", "grape_variety": "Pinotage",
+    })
+    assert apply_winelist_correction(data, 0, entry, OLD_WALL)
+    assert data["recommendation"]["index"] == 0
+    assert data["recommendation"]["name"] == HARBOR
+    assert data["recommendation"]["why"] is None
+    assert data["alternates"] == [0]
+
+
+def test_missing_vintage_does_not_make_a_wine_partial():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Old Wall",
+            "producer": NORTHRIDGE,
+            "grape": "Chenin Blanc",
+            "visible_text": "NORTHRIDGE OLD WALL CHENIN BLANC",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    assert data["wines"][0]["legibility"] == "readable"
+    assert data["wines"][0]["vintage"] is None
+    assert data["wines"][0]["wine_type"] == "WH"
+
+
+def test_vintage_not_in_visible_text_is_nulled():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Old Wall",
+            "producer": NORTHRIDGE,
+            "grape": "Chenin Blanc",
+            "vintage": 2018,
+            "visible_text": "NORTHRIDGE OLD WALL CHENIN BLANC",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    assert data["wines"][0]["vintage"] is None
+    assert data["wines"][0]["legibility"] == "readable"
+    assert data["wines"][0]["grape"] == "Chenin Blanc"
+
+
+def test_unread_name_words_downgrade_to_partial():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Sunfall",
+            "producer": NORTHRIDGE,
+            "grape": "Cabernet Sauvignon",
+            "visible_text": "NORTHRIDGE CHENIN",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    assert wine["legibility"] == "partial"
+    assert wine["grape"] is None
+    assert wine["note"] is None
+
+
+def test_low_confidence_readable_is_partial():
+    assert WINELIST_READABLE_CONFIDENCE == 0.45
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Old Wall",
+            "producer": NORTHRIDGE,
+            "grape": "Chenin Blanc",
+            "visible_text": "NORTHRIDGE OLD WALL CHENIN BLANC",
+            "confidence": 0.2,
+            "legibility": "readable",
+        }],
+    })
+    assert data["wines"][0]["legibility"] == "partial"
+
+
+def test_missing_legibility_is_not_assumed_readable_from_a_name_alone():
+    data = normalize_winelist_read({
+        "wines": [{"name": "Red", "producer": "", "confidence": 0.9}],
+    })
+    assert data["wines"][0]["legibility"] != "readable"
+
+
+def test_grape_alias_syrah_matches_shiraz_in_visible_text():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Reserve",
+            "producer": NORTHRIDGE,
+            "grape": "Syrah",
+            "visible_text": "NORTHRIDGE RESERVE SHIRAZ 2021",
+            "vintage": 2021,
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    assert data["wines"][0]["grape"] == "Syrah"
+    assert data["wines"][0]["vintage"] == 2021
+    assert data["wines"][0]["legibility"] == "readable"
+
+
+def test_visible_text_match_ignores_case_accents_and_punctuation():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Chenin Blanc",
+            "producer": "Coteaux",
+            "grape": "Chenin Blanc",
+            "visible_text": "COTEAUX — CHÉNIN-BLANC",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    assert data["wines"][0]["legibility"] == "readable"
+    assert data["wines"][0]["grape"] == "Chenin Blanc"
+
+
+def test_malformed_fields_are_coerced_per_field():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": 2021,
+            "producer": NORTHRIDGE,
+            "grape": ["Chenin", "Blanc"],
+            "visible_text": "NORTHRIDGE 2021 CHENIN BLANC",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    assert data["wines"][0]["name"] == "2021"
+    assert "Chenin" in data["wines"][0]["grape"]
+
+
+def test_malformed_pick_drops_the_recommendation_only():
+    assert _normalize_winelist_pick({
+        "recommendation": {"index": 0, "name": "X", "why": ["nope"]},
+        "alternates": [1],
+    }) is None
+    assert _normalize_winelist_pick({
+        "recommendation": {"index": 0, "name": "X", "why": "ok"},
+        "alternates": "nope",
+    }) is None
+    clean = _normalize_winelist_pick({
+        "recommendation": {"index": 0, "name": 12, "why": "ok"},
+        "alternates": [2],
+    })
+    assert clean["recommendation"]["name"] == "12"
+    assert clean["alternates"] == [2]
+
+
+def test_index_name_disagreement_trusts_index_and_drops_why():
+    data = {
+        "wines": [_readable(OLD_WALL), _readable(HARBOR, producer="Harbor Light",
+                                                 grape="Pinotage", wine_type="RE")],
+    }
+    bind_winelist_recommendation(data, {
+        "recommendation": {"index": 0, "name": HARBOR, "why": "Smoky Pinotage."},
+        "alternates": [1],
+    })
+    assert data["recommendation"]["index"] == 0
+    assert data["recommendation"]["name"] == OLD_WALL
+    assert data["recommendation"]["why"] is None
+
+
+def test_cellar_match_uses_serializer_field_names():
+    """WineSerializer returns grape_variety and region_name, not grape/region."""
+    wine = {
+        "id": 9,
+        "name": "Harbor Light Pinotage 2019",
+        "producer": "Harbor Light",
+        "grape_variety": "Pinotage",
+        "region_name": "Coastal",
+        "wine_type": "RE",
+        "vintage": 2019,
+        "country": "ZA",
+        "comment": "Dark fruit and smoke.",
+        "market_price": 18,
+        "market_price_currency": "ZAR",
+    }
+    entry = list_entry_from_cellar(wine)
+    assert entry["grape"] == "Pinotage"
+    assert entry["region"] == "Coastal"
+    reconcile_wine_type(entry)
+    assert entry["wine_type"] == "RE"
+
+
+def test_partial_rows_are_not_already_owned_and_empty_label_is_not_rendered():
+    data = {
+        "scene": "shelf",
+        "wines": [
+            {
+                "name": "", "producer": NORTHRIDGE, "legibility": "partial",
+                "already_owned": True,
+            },
+            _readable(OLD_WALL),
+        ],
+        "recommendation": {"index": 1, "name": OLD_WALL, "why": "Dry."},
+        "alternates": [],
+    }
+    hits = mark_owned_wines(data, [
+        {"name": "Northridge Cellars Old Wall Chenin", "producer": NORTHRIDGE},
+    ])
+    assert data["wines"][0]["already_owned"] is False
+    assert hits == 1
+    text, _ = build_winelist_view(data)
+    assert "You already own  —" not in text
+    assert "You already own  — …" not in text
+    assert NORTHRIDGE in text
+
+
+def test_correction_keeps_original_price_when_currency_differs():
+    data = {
+        "wines": [_readable(OLD_WALL)],
+        "recommendation": {"index": 0, "name": OLD_WALL, "why": "x"},
+        "alternates": [],
+        "currency": "ZAR",
+    }
+    data["wines"][0]["list_price"] = 89
+    data["wines"][0]["list_price_currency"] = "ZAR"
+    entry = list_entry_from_label({
+        "name": HARBOR, "producer": "Harbor Light",
+        "vintage": 2019, "wine_type": "RE", "grape_variety": "Pinotage",
+        "list_price": 45,
+    })
+    entry["list_price_currency"] = "USD"
+    apply_winelist_correction(data, 0, entry, OLD_WALL)
+    assert data["wines"][0]["list_price"] == 89
+
+
+def test_correction_replaces_price_when_currency_matches_and_in_range():
+    data = {
+        "wines": [_readable(OLD_WALL)],
+        "recommendation": {"index": 0, "name": OLD_WALL, "why": "x"},
+        "alternates": [],
+        "currency": "ZAR",
+    }
+    data["wines"][0]["list_price"] = 89
+    entry = list_entry_from_label({
+        "name": HARBOR, "producer": "Harbor Light",
+        "vintage": 2019, "wine_type": "RE", "grape_variety": "Pinotage",
+        "list_price": 95,
+    })
+    apply_winelist_correction(data, 0, entry, OLD_WALL)
+    assert data["wines"][0]["list_price"] == 95
+
+
+def test_unreadable_empty_card_does_not_invite_typing():
+    text, keyboard = build_winelist_view({
+        "wines": [], "recommendation": None, "unreadable_count": 2,
+        "scene": "menu",
+    })
+    assert "type a producer" not in text.lower()
+    assert not keyboard.inline_keyboard
+
+
+def test_pick_uses_json_schema():
+    vision = {
+        "type": "winelist",
+        "scene": "shelf",
+        "wines": [_readable(OLD_WALL)],
+        "unreadable_count": 0,
+    }
+    rec = {
+        "recommendation": {"index": 0, "name": OLD_WALL, "why": "Dry Chenin."},
+        "alternates": [],
+    }
+    with patch("integrations.grok_vision.requests.post",
+               side_effect=[_completions(vision), _completions(rec)]) as post:
+        GrokVisionAPI("k").analyse_wine_list(b"jpeg", cellar_summary="Chenin (2)")
+    schema = post.call_args_list[1].kwargs["json"]["response_format"]["json_schema"]
+    assert schema["name"] == "winelist_pick"
+    assert schema["strict"] is True
+    assert post.call_args_list[0].kwargs["json"]["max_tokens"] == 8192
+
+
+def test_truncated_vision_still_returns_parsed_rows():
+    vision = {
+        "type": "winelist",
+        "scene": "shelf",
+        "wines": [_readable(OLD_WALL)],
+        "unreadable_count": 0,
+    }
+    rec = {
+        "recommendation": {"index": 0, "name": OLD_WALL, "why": "Dry."},
+        "alternates": [],
+    }
+    with patch("integrations.grok_vision.requests.post", side_effect=[
+        _completions(vision, finish_reason="length"),
+        _completions(rec),
+    ]):
+        data = GrokVisionAPI("k").analyse_wine_list(b"jpeg")
+    assert data["truncated"] is True
+    assert data["wines"][0]["name"] == OLD_WALL
+
+
+def test_pick_failure_keeps_the_list():
+    vision = {
+        "type": "winelist",
+        "scene": "shelf",
+        "wines": [_readable(OLD_WALL), _readable(HARBOR, producer="Harbor Light",
+                                                 grape="Pinotage", wine_type="RE")],
+        "unreadable_count": 0,
+    }
+    fail = MagicMock()
+    fail.raise_for_status.side_effect = requests.HTTPError()
+    with patch("integrations.grok_vision.requests.post",
+               side_effect=[_completions(vision), fail]):
+        data = GrokVisionAPI("k").analyse_wine_list(b"jpeg", cellar_summary="x")
+    assert data["pick_failed"] is True
+    assert data["recommendation"] is None
+    text, _ = build_winelist_view(data)
+    assert "I couldn't choose a pick this time" in text
+    assert OLD_WALL in text
+
+
+def _cb_update(handler, data, *, chat_id=4242, message_id=7):
+    query = AsyncMock()
+    query.data = data
+    query.message = MagicMock()
+    query.message.chat_id = chat_id
+    query.message.message_id = message_id
+    query.message.reply_text = AsyncMock()
+    query.answer = AsyncMock()
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_chat.id = chat_id
+    return update, query
+
+
+@pytest.mark.asyncio
+async def test_wrong_callback_opens_correction_with_cancel():
+    api = MagicMock()
+    handler = _handler(api)
+    wines = [
+        _readable("Chenin Blanc", producer="Northridge Cellars"),
+        _readable("Chenin Blanc", producer="Stonekiln"),
+    ]
+    handler._winelists["4242:7"] = {
+        "data": {
+            "wines": wines,
+            "recommendation": {"index": 1, "name": "Chenin Blanc", "why": "x"},
+            "alternates": [],
+        },
+        "time": time.time(),
+        "api": api,
+    }
+    update, query = _cb_update(handler, _cb("wlf", page=0))
+    await handler._handle_callback(update, MagicMock())
+    pending = handler._correction_for(4242)
+    assert pending["index"] == 0
+    prompt = query.message.reply_text.call_args
+    assert "Northridge Cellars Chenin Blanc" in prompt.args[0]
+    markup = prompt.kwargs["reply_markup"]
+    labels = [b.text for row in markup.inline_keyboard for b in row]
+    assert any("Cancel" in t for t in labels)
+
+
+@pytest.mark.asyncio
+async def test_cancel_drops_the_pending_correction():
+    api = MagicMock()
+    handler = _handler(api)
+    handler._winelist_corrections["4242"] = {
+        "list_key": "4242:7", "index": 0, "wrong_name": OLD_WALL, "time": time.time(),
+    }
+    update, query = _cb_update(handler, _cb("wlc"))
+    await handler._handle_callback(update, MagicMock())
+    assert handler._correction_for(4242) is None
+    assert "Cancelled" in query.edit_message_text.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_cellar_match_correction_keeps_grape_and_does_not_move_pick():
+    api = MagicMock()
+    api.search_wines.return_value = [{
+        "id": 9,
+        "name": "Harbor Light Pinotage 2019",
+        "producer": "Harbor Light",
+        "grape_variety": "Pinotage",
+        "region_name": "Coastal",
+        "wine_type": "RE",
+        "vintage": 2019,
+        "comment": "Dark fruit.",
+    }]
+    api.list_all_wines.return_value = []
+    api.get_taste.return_value = {}
+    handler = _handler(api)
+    data = {
+        "wines": [
+            _readable("Chenin Blanc", producer="Northridge Cellars"),
+            _readable("Chenin Blanc", producer="Stonekiln"),
+        ],
+        "recommendation": {"index": 1, "name": "Chenin Blanc", "why": "Dry."},
+        "alternates": [0],
+        "corrections": [],
+        "scene": "shelf",
+    }
+    handler._winelists["4242:7"] = {
+        "data": data, "time": time.time(), "api": api, "intent_id": 3,
+    }
+    handler._winelist_corrections["4242"] = {
+        "list_key": "4242:7", "index": 0, "wrong_name": "Chenin Blanc",
+        "time": time.time(),
+    }
+    bot = MagicMock()
+    bot.edit_message_text = AsyncMock()
+    bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=11))
+    update = MagicMock()
+    update.effective_chat.id = 4242
+    update.get_bot.return_value = bot
+    status = AsyncMock()
+    update.message.reply_text = AsyncMock(return_value=status)
+
+    assert await handler._maybe_correct_winelist_text(update, "Harbor Light") is True
+    assert data["wines"][0]["grape"] == "Pinotage"
+    assert data["wines"][0]["region"] == "Coastal"
+    assert data["recommendation"]["index"] == 1
+    assert data["recommendation"]["why"] == "Dry."
+    api.update_intent.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_first_readable_correction_generates_a_pick():
+    api = MagicMock()
+    api.search_wines.return_value = []
+    api.list_all_wines.return_value = []
+    api.get_taste.return_value = {"summary": "Styles: White (1)"}
+    handler = _handler(api)
+    handler.set_identify_callback(lambda *a, **k: {
+        "name": OLD_WALL, "producer": NORTHRIDGE,
+        "grape_variety": "Chenin Blanc", "wine_type": "WH",
+    })
+    handler.set_winelist_recommend_callback(lambda data, summary: {
+        "recommendation": {"index": 0, "name": OLD_WALL, "why": "Dry Chenin."},
+        "alternates": [],
+    })
+    data = {
+        "wines": [dict(SHELF["wines"][1])],
+        "recommendation": None,
+        "alternates": [],
+        "corrections": [],
+        "scene": "shelf",
+    }
+    handler._winelists["4242:7"] = {
+        "data": data, "time": time.time(), "api": api,
+    }
+    handler._winelist_corrections["4242"] = {
+        "list_key": "4242:7", "index": 0, "wrong_name": NORTHRIDGE,
+        "time": time.time(),
+    }
+    bot = MagicMock()
+    bot.edit_message_text = AsyncMock()
+    bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=11))
+    update = MagicMock()
+    update.effective_chat.id = 4242
+    update.get_bot.return_value = bot
+    update.message.reply_text = AsyncMock(return_value=AsyncMock())
+
+    assert await handler._maybe_correct_winelist_text(update, OLD_WALL) is True
+    assert data["recommendation"]["index"] == 0
+    assert data["recommendation"]["why"] == "Dry Chenin."
+    posted = bot.send_message.call_args.kwargs["text"]
+    assert "I'd go for" in posted
+
+
+@pytest.mark.asyncio
+async def test_correction_uses_originating_household_after_a_switch():
+    api_home = MagicMock()
+    api_home.search_wines.return_value = []
+    api_home.list_all_wines.return_value = []
+    api_home.get_taste.return_value = {}
+    api_home.update_intent.return_value = {"id": 4}
+    api_other = MagicMock()
+    handler = TelegramBotHandler(
+        bot_token="t", chat_ids=["4242"], wine_cellar_api=api_other,
+        chat_id_to_api={"4242": api_other}, pending_store={},
+    )
+    handler.set_identify_callback(lambda *a, **k: {
+        "name": HARBOR, "producer": "Harbor Light",
+        "grape_variety": "Pinotage", "wine_type": "RE",
+    })
+    data = {
+        "wines": [_readable(OLD_WALL)],
+        "recommendation": {"index": 0, "name": OLD_WALL, "why": "x"},
+        "alternates": [],
+        "corrections": [],
+    }
+    handler._winelists["4242:7"] = {
+        "data": data, "time": time.time(), "api": api_home, "intent_id": 4,
+    }
+    handler._winelist_corrections["4242"] = {
+        "list_key": "4242:7", "index": 0, "wrong_name": OLD_WALL,
+        "time": time.time(),
+    }
+    bot = MagicMock()
+    bot.edit_message_text = AsyncMock()
+    bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=11))
+    update = MagicMock()
+    update.effective_chat.id = 4242
+    update.get_bot.return_value = bot
+    update.message.reply_text = AsyncMock(return_value=AsyncMock())
+
+    assert await handler._maybe_correct_winelist_text(update, HARBOR) is True
+    api_home.update_intent.assert_called_once()
+    api_other.update_intent.assert_not_called()
+    api_home.search_wines.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_failed_save_tells_the_user():
+    api = MagicMock()
+    api.search_wines.return_value = []
+    api.list_all_wines.return_value = []
+    api.get_taste.return_value = {}
+    api.update_intent.side_effect = RuntimeError("cellar down")
+    handler = _handler(api)
+    handler.set_identify_callback(lambda *a, **k: {
+        "name": HARBOR, "producer": "Harbor Light",
+        "grape_variety": "Pinotage", "wine_type": "RE",
+    })
+    data = {
+        "wines": [_readable(OLD_WALL)],
+        "recommendation": {"index": 0, "name": OLD_WALL, "why": "x"},
+        "alternates": [],
+        "corrections": [],
+    }
+    handler._winelists["4242:7"] = {
+        "data": data, "time": time.time(), "api": api, "intent_id": 9,
+    }
+    handler._winelist_corrections["4242"] = {
+        "list_key": "4242:7", "index": 0, "wrong_name": OLD_WALL,
+        "time": time.time(),
+    }
+    bot = MagicMock()
+    bot.edit_message_text = AsyncMock()
+    bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=11))
+    update = MagicMock()
+    update.effective_chat.id = 4242
+    update.get_bot.return_value = bot
+    update.message.reply_text = AsyncMock(return_value=AsyncMock())
+
+    assert await handler._maybe_correct_winelist_text(update, HARBOR) is True
+    posted = bot.send_message.call_args.kwargs["text"]
+    assert "Couldn't save" in posted
+    assert HARBOR in posted
+
