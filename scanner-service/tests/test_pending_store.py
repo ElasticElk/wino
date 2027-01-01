@@ -308,12 +308,14 @@ def test_menu_scene_still_says_on_the_list():
 def test_winelist_prompt_forbids_invented_list_prices():
     from integrations.grok_vision import build_winelist_prompt, build_triage_prompt
 
-    prompt = build_winelist_prompt("they drink Chenin", "GBP", "GB")
+    prompt = build_winelist_prompt("GBP", "GB")
     assert '"scene": "bottles"' in prompt
     assert "MUST be null" in prompt
     assert "This is NOT a wine list" in prompt
-    assert '"detail"' in prompt
-    assert "two short sentences" in prompt.lower()
+    assert "legibility" in prompt
+    assert '"vintage": null' in prompt
+    assert "they drink" not in prompt.lower()
+    assert "taste" not in prompt.lower() or "Do not use anyone's taste" in prompt
 
     triage = build_triage_prompt("GBP", "GB")
     assert "MORE THAN ONE WINE" in triage
@@ -335,7 +337,7 @@ def test_correction_replaces_the_misread_slot():
     })
     assert apply_winelist_correction(data, 2, entry, "Ruinart Blanc de Blancs NV")
     assert data["wines"][2]["name"] == "Kanonkop Pinotage"
-    assert data["wines"][2]["list_price"] is None
+    assert data["wines"][2]["list_price"] == 120  # original list price kept
     assert data["recommendation"]["name"] != "Kanonkop Pinotage"  # wasn't the pick
 
 
@@ -350,6 +352,7 @@ def test_correction_retargets_the_recommendation_when_that_wine_was_wrong():
         data, 1, entry, "Produttori del Barbaresco 2019",
     )
     assert data["recommendation"]["name"] == "The Real Barbaresco"
+    assert data["recommendation"]["why"] is None
 
 
 def test_correction_retargets_pick_when_vintage_label_disagrees():

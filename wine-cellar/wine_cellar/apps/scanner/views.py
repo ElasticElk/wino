@@ -1244,11 +1244,138 @@ _ASK_PATCH_KEYS = (
     "fallback",
 )
 _ASK_OUTCOMES = ("pending", "accepted", "rejected", "abandoned")
+_WINELIST_PATCH_KEYS = ("wines", "recommendation", "corrections", "scene")
+_WINELIST_MAX_WINES = 20
+_WINELIST_MAX_CORRECTIONS = 50
+_WINELIST_SCENES = ("menu", "shelf", "bottles")
+_WINELIST_WINE_KEYS = frozenset({
+    "name", "producer", "vintage", "grape", "wine_type", "region", "country",
+    "legibility", "confidence", "note", "detail", "list_price", "retail_price",
+    "retail_currency", "visible_text", "already_owned", "category",
+    "list_price_currency", "appellation",
+})
+_WINELIST_REC_KEYS = frozenset({"index", "name", "why"})
+_WINELIST_CORR_KEYS = frozenset({"index", "old", "new"})
+_WINELIST_STR_LIMITS = {
+    "name": 200,
+    "producer": 120,
+    "grape": 120,
+    "region": 120,
+    "country": 16,
+    "wine_type": 8,
+    "legibility": 16,
+    "note": 500,
+    "detail": 800,
+    "visible_text": 4000,
+    "category": 8,
+    "retail_currency": 8,
+    "list_price_currency": 8,
+    "why": 400,
+    "old": 200,
+    "new": 200,
+    "appellation": 120,
+}
+
+
+def _winelist_str(value, field):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    limit = _WINELIST_STR_LIMITS.get(field, 200)
+    if len(value) > limit:
+        raise ValueError(f"{field} is too long")
+    return value
+
+
+def _winelist_number(value, field):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be a number")
+    return value
+
+
+def _clean_winelist_wine(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("each wine must be an object")
+    out = {}
+    for key, value in raw.items():
+        if key not in _WINELIST_WINE_KEYS:
+            continue
+        if key in _WINELIST_STR_LIMITS:
+            out[key] = _winelist_str(value, key)
+        elif key == "vintage":
+            if value is None:
+                out[key] = None
+            elif isinstance(value, int) and not isinstance(value, bool):
+                out[key] = value
+            else:
+                raise ValueError("vintage must be an integer")
+        elif key == "confidence":
+            conf = _winelist_number(value, "confidence")
+            if conf is not None and not 0 <= float(conf) <= 1:
+                raise ValueError("confidence must be between 0 and 1")
+            out[key] = conf
+        elif key in ("list_price", "retail_price"):
+            out[key] = _winelist_number(value, key)
+        elif key == "already_owned":
+            if value is not None and not isinstance(value, bool):
+                raise ValueError("already_owned must be a boolean")
+            out[key] = value
+        else:
+            out[key] = value
+    return out
+
+
+def _clean_winelist_recommendation(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("recommendation must be an object")
+    out = {}
+    for key, value in raw.items():
+        if key not in _WINELIST_REC_KEYS:
+            continue
+        if key == "index":
+            if value is None:
+                out[key] = None
+            elif isinstance(value, int) and not isinstance(value, bool):
+                out[key] = value
+            else:
+                raise ValueError("recommendation.index must be an integer")
+        elif key == "why":
+            if value is None:
+                out[key] = None
+            else:
+                out[key] = _winelist_str(value, "why")
+        else:
+            out[key] = _winelist_str(value, key)
+    return out
+
+
+def _clean_winelist_correction(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("each correction must be an object")
+    out = {}
+    for key, value in raw.items():
+        if key not in _WINELIST_CORR_KEYS:
+            continue
+        if key == "index":
+            if value is None:
+                out[key] = None
+            elif isinstance(value, int) and not isinstance(value, bool):
+                out[key] = value
+            else:
+                raise ValueError("correction.index must be an integer")
+        else:
+            out[key] = _winelist_str(value, key)
+    return out
 
 
 @method_decorator(login_not_required, name="dispatch")
 class HouseholdTasteIntentView(APIView):
-    """Update one recommendation record. Look and winelist rows are not writable."""
+    """Update one recommendation or wine-list record. Look rows are not writable."""
 
     authentication_classes = [TokenAuthentication]
     permission_classes = [IsAuthenticated]
@@ -1259,6 +1386,20 @@ class HouseholdTasteIntentView(APIView):
             return Response(
                 {"error": "No household found"}, status=status.HTTP_404_NOT_FOUND,
             )
+        intent = TasteIntent.objects.filter(pk=pk, household=household).first()
+        if intent is None:
+            return Response(
+                {"error": "Recommendation not found"}, status=status.HTTP_404_NOT_FOUND,
+            )
+        if intent.kind == TasteIntent.ASK:
+            return self._patch_ask(request, intent)
+        if intent.kind == TasteIntent.WINELIST:
+            return self._patch_winelist(request, intent)
+        return Response(
+            {"error": "Recommendation not found"}, status=status.HTTP_404_NOT_FOUND,
+        )
+
+    def _patch_ask(self, request, intent):
         unknown = [key for key in request.data if key not in _ASK_PATCH_KEYS]
         if unknown:
             return Response(
@@ -1270,17 +1411,58 @@ class HouseholdTasteIntentView(APIView):
                 {"error": "outcome must be pending, accepted, rejected or abandoned"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        intent = TasteIntent.objects.filter(
-            pk=pk, household=household, kind=TasteIntent.ASK,
-        ).first()
-        if intent is None:
-            return Response(
-                {"error": "Recommendation not found"}, status=status.HTTP_404_NOT_FOUND,
-            )
         payload = dict(intent.payload or {})
         for key in _ASK_PATCH_KEYS:
             if key in request.data:
                 payload[key] = request.data[key]
+        intent.payload = payload
+        intent.save(update_fields=["payload"])
+        return Response({"id": intent.id, "payload": payload})
+
+    def _patch_winelist(self, request, intent):
+        body = request.data
+        if not isinstance(body, dict):
+            return Response(
+                {"error": "body must be a JSON object"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        unknown = [key for key in body if key not in _WINELIST_PATCH_KEYS]
+        if unknown:
+            return Response(
+                {"error": "unknown key", "keys": unknown},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        payload = dict(intent.payload or {})
+        try:
+            if "wines" in body:
+                wines = body["wines"]
+                if not isinstance(wines, list):
+                    raise ValueError("wines must be a list")
+                if len(wines) > _WINELIST_MAX_WINES:
+                    raise ValueError("wines list is too long")
+                payload["wines"] = [_clean_winelist_wine(w) for w in wines]
+            if "recommendation" in body:
+                payload["recommendation"] = _clean_winelist_recommendation(
+                    body["recommendation"],
+                )
+            if "corrections" in body:
+                corrections = body["corrections"]
+                if not isinstance(corrections, list):
+                    raise ValueError("corrections must be a list")
+                if len(corrections) > _WINELIST_MAX_CORRECTIONS:
+                    raise ValueError("corrections list is too long")
+                payload["corrections"] = [
+                    _clean_winelist_correction(row) for row in corrections
+                ]
+            if "scene" in body:
+                scene = body.get("scene") or payload.get("scene") or ""
+                if scene and scene not in _WINELIST_SCENES:
+                    raise ValueError("scene must be menu, shelf or bottles")
+                payload["scene"] = scene
+        except ValueError as exc:
+            return Response(
+                {"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST,
+            )
         intent.payload = payload
         intent.save(update_fields=["payload"])
         return Response({"id": intent.id, "payload": payload})

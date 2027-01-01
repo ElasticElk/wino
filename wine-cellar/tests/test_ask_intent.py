@@ -10,12 +10,13 @@ import pytest
 from django.urls import reverse
 from rest_framework.authtoken.models import Token
 
+from wine_cellar.apps.api.serializers import WineSerializer
 from wine_cellar.apps.scanner.households import get_user_household
 from wine_cellar.apps.scanner.models import Household
 from wine_cellar.apps.storage.models import StorageItem
 from wine_cellar.apps.storage.tests.factories import StorageFactory
 from wine_cellar.apps.user.tests.factories import UserFactory
-from wine_cellar.apps.wine.models import TasteIntent
+from wine_cellar.apps.wine.models import Grape, Region, TasteIntent
 from wine_cellar.apps.wine.taste import rebuild_snapshot, record_intent
 from wine_cellar.apps.wine.tests.factories import WineFactory
 
@@ -182,6 +183,45 @@ def test_patch_rejects_bad_outcome(client, cellar):
     assert "outcome" not in intent.payload
 
 
+def test_patch_winelist_stores_the_corrected_read(client, cellar):
+    user, household, _wine, token = cellar
+    intent = record_intent(household, user, "winelist", {
+        "scene": "shelf",
+        "wines": [
+            {"name": "Northridge Cellars Old Wall Chenin",
+             "producer": "Northridge Cellars", "grape": "Chenin Blanc",
+             "legibility": "readable", "confidence": 0.9},
+        ],
+        "recommendation": {"name": "Northridge Cellars Old Wall Chenin",
+                           "why": "Dry Chenin."},
+        "corrections": [],
+    })
+    _client(client, token)
+    response = client.patch(
+        reverse("api-household-taste-intent", args=[intent.id]),
+        data={
+            "wines": [
+                {"name": "Harbor Light Pinotage", "producer": "Harbor Light",
+                 "grape": "Pinotage", "legibility": "readable", "confidence": 1},
+            ],
+            "recommendation": {"name": "Harbor Light Pinotage", "why": None,
+                               "index": 0},
+            "corrections": [
+                {"index": 0, "old": "Northridge Cellars Old Wall Chenin",
+                 "new": "Harbor Light Pinotage"},
+            ],
+        },
+        content_type="application/json",
+    )
+    assert response.status_code == 200
+    payload = response.json()["payload"]
+    assert payload["wines"][0]["name"] == "Harbor Light Pinotage"
+    assert payload["recommendation"]["why"] is None
+    assert payload["corrections"][0]["new"] == "Harbor Light Pinotage"
+    intent.refresh_from_db()
+    assert intent.payload["wines"][0]["grape"] == "Pinotage"
+
+
 def test_patch_on_a_look_intent_is_404(client, cellar):
     user, household, _wine, token = cellar
     intent = record_intent(household, user, "look", {"name": "Sancerre"})
@@ -194,3 +234,82 @@ def test_patch_on_a_look_intent_is_404(client, cellar):
     assert response.status_code == 404
     intent.refresh_from_db()
     assert intent.payload == {"name": "Sancerre"}
+
+
+def test_wine_serializer_exposes_grape_variety_and_region_name(cellar):
+    user, household, wine, _token = cellar
+    wine.grapes.clear()
+    grape = Grape.objects.create(name="Pinotage", user=user)
+    wine.grapes.add(grape)
+    wine.region = Region.objects.create(name="Coastal", user=user)
+    wine.producer = "Harbor Light"
+    wine.save()
+    data = WineSerializer(wine).data
+    assert data["grape_variety"] == "Pinotage"
+    assert data["region_name"] == "Coastal"
+    assert "grape" not in data
+    assert "region" not in data or data.get("region") != "Coastal"
+
+
+def test_patch_winelist_rejects_a_non_object_body(client, cellar):
+    user, household, _wine, token = cellar
+    intent = record_intent(household, user, "winelist", {"scene": "shelf", "wines": []})
+    _client(client, token)
+    response = client.patch(
+        reverse("api-household-taste-intent", args=[intent.id]),
+        data=[1, 2, 3],
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+    assert "object" in response.json()["error"]
+
+
+def test_patch_winelist_rejects_an_oversized_list(client, cellar):
+    user, household, _wine, token = cellar
+    intent = record_intent(household, user, "winelist", {"scene": "shelf", "wines": []})
+    _client(client, token)
+    response = client.patch(
+        reverse("api-household-taste-intent", args=[intent.id]),
+        data={"wines": [{"name": f"Wine {i}"} for i in range(21)]},
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+    assert "too long" in response.json()["error"]
+    intent.refresh_from_db()
+    assert intent.payload["wines"] == []
+
+
+def test_patch_winelist_rejects_a_non_object_wine(client, cellar):
+    user, household, _wine, token = cellar
+    intent = record_intent(household, user, "winelist", {"scene": "shelf", "wines": []})
+    _client(client, token)
+    response = client.patch(
+        reverse("api-household-taste-intent", args=[intent.id]),
+        data={"wines": ["not-an-object"]},
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+
+
+def test_patch_winelist_rejects_a_bad_scene_and_recommendation(client, cellar):
+    user, household, _wine, token = cellar
+    intent = record_intent(household, user, "winelist", {"scene": "shelf", "wines": []})
+    _client(client, token)
+    response = client.patch(
+        reverse("api-household-taste-intent", args=[intent.id]),
+        data={"scene": "pantry"},
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+    response = client.patch(
+        reverse("api-household-taste-intent", args=[intent.id]),
+        data={"recommendation": "the chenin"},
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+    response = client.patch(
+        reverse("api-household-taste-intent", args=[intent.id]),
+        data={"corrections": [{"index": 0, "old": "x", "new": "y" * 201}]},
+        content_type="application/json",
+    )
+    assert response.status_code == 400
