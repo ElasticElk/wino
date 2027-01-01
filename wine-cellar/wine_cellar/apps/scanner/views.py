@@ -1244,11 +1244,12 @@ _ASK_PATCH_KEYS = (
     "fallback",
 )
 _ASK_OUTCOMES = ("pending", "accepted", "rejected", "abandoned")
+_WINELIST_PATCH_KEYS = ("wines", "recommendation", "corrections", "scene")
 
 
 @method_decorator(login_not_required, name="dispatch")
 class HouseholdTasteIntentView(APIView):
-    """Update one recommendation record. Look and winelist rows are not writable."""
+    """Update one recommendation or wine-list record. Look rows are not writable."""
 
     authentication_classes = [TokenAuthentication]
     permission_classes = [IsAuthenticated]
@@ -1259,6 +1260,20 @@ class HouseholdTasteIntentView(APIView):
             return Response(
                 {"error": "No household found"}, status=status.HTTP_404_NOT_FOUND,
             )
+        intent = TasteIntent.objects.filter(pk=pk, household=household).first()
+        if intent is None:
+            return Response(
+                {"error": "Recommendation not found"}, status=status.HTTP_404_NOT_FOUND,
+            )
+        if intent.kind == TasteIntent.ASK:
+            return self._patch_ask(request, intent)
+        if intent.kind == TasteIntent.WINELIST:
+            return self._patch_winelist(request, intent)
+        return Response(
+            {"error": "Recommendation not found"}, status=status.HTTP_404_NOT_FOUND,
+        )
+
+    def _patch_ask(self, request, intent):
         unknown = [key for key in request.data if key not in _ASK_PATCH_KEYS]
         if unknown:
             return Response(
@@ -1270,17 +1285,42 @@ class HouseholdTasteIntentView(APIView):
                 {"error": "outcome must be pending, accepted, rejected or abandoned"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        intent = TasteIntent.objects.filter(
-            pk=pk, household=household, kind=TasteIntent.ASK,
-        ).first()
-        if intent is None:
-            return Response(
-                {"error": "Recommendation not found"}, status=status.HTTP_404_NOT_FOUND,
-            )
         payload = dict(intent.payload or {})
         for key in _ASK_PATCH_KEYS:
             if key in request.data:
                 payload[key] = request.data[key]
+        intent.payload = payload
+        intent.save(update_fields=["payload"])
+        return Response({"id": intent.id, "payload": payload})
+
+    def _patch_winelist(self, request, intent):
+        unknown = [key for key in request.data if key not in _WINELIST_PATCH_KEYS]
+        if unknown:
+            return Response(
+                {"error": "unknown key", "keys": unknown},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        payload = dict(intent.payload or {})
+        if "wines" in request.data:
+            wines = request.data["wines"]
+            if not isinstance(wines, list):
+                return Response(
+                    {"error": "wines must be a list"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            payload["wines"] = wines[:20]
+        if "recommendation" in request.data:
+            payload["recommendation"] = request.data["recommendation"]
+        if "corrections" in request.data:
+            corrections = request.data["corrections"]
+            if not isinstance(corrections, list):
+                return Response(
+                    {"error": "corrections must be a list"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            payload["corrections"] = corrections[:50]
+        if "scene" in request.data:
+            payload["scene"] = request.data.get("scene") or payload.get("scene") or ""
         intent.payload = payload
         intent.save(update_fields=["payload"])
         return Response({"id": intent.id, "payload": payload})

@@ -182,6 +182,45 @@ def test_patch_rejects_bad_outcome(client, cellar):
     assert "outcome" not in intent.payload
 
 
+def test_patch_winelist_stores_the_corrected_read(client, cellar):
+    user, household, _wine, token = cellar
+    intent = record_intent(household, user, "winelist", {
+        "scene": "shelf",
+        "wines": [
+            {"name": "Northridge Cellars Old Wall Chenin",
+             "producer": "Northridge Cellars", "grape": "Chenin Blanc",
+             "legibility": "readable", "confidence": 0.9},
+        ],
+        "recommendation": {"name": "Northridge Cellars Old Wall Chenin",
+                           "why": "Dry Chenin."},
+        "corrections": [],
+    })
+    _client(client, token)
+    response = client.patch(
+        reverse("api-household-taste-intent", args=[intent.id]),
+        data={
+            "wines": [
+                {"name": "Harbor Light Pinotage", "producer": "Harbor Light",
+                 "grape": "Pinotage", "legibility": "readable", "confidence": 1},
+            ],
+            "recommendation": {"name": "Harbor Light Pinotage", "why": None,
+                               "index": 0},
+            "corrections": [
+                {"index": 0, "old": "Northridge Cellars Old Wall Chenin",
+                 "new": "Harbor Light Pinotage"},
+            ],
+        },
+        content_type="application/json",
+    )
+    assert response.status_code == 200
+    payload = response.json()["payload"]
+    assert payload["wines"][0]["name"] == "Harbor Light Pinotage"
+    assert payload["recommendation"]["why"] is None
+    assert payload["corrections"][0]["new"] == "Harbor Light Pinotage"
+    intent.refresh_from_db()
+    assert intent.payload["wines"][0]["grape"] == "Pinotage"
+
+
 def test_patch_on_a_look_intent_is_404(client, cellar):
     user, household, _wine, token = cellar
     intent = record_intent(household, user, "look", {"name": "Sancerre"})

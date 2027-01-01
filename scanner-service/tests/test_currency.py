@@ -18,7 +18,7 @@ def test_currency_code_accepts_symbols_and_words():
 
 
 def test_winelist_prompt_keeps_printed_prices_in_their_own_currency():
-    prompt = build_winelist_prompt("summary", "GBP", "GB")
+    prompt = build_winelist_prompt("GBP", "GB")
     assert "do not\n                 convert it" in prompt
     assert '"retail_currency": "GBP"' in prompt
 
@@ -48,3 +48,12 @@ def test_label_entry_estimate_uses_the_users_currency():
         {"name": "X", "market_price": 14, "market_price_currency": "EUR"}, "GBP",
     )
     assert entry["retail_currency"] == "EUR"
+    entry = list_entry_from_label({
+        "name": "Old Wall Chenin", "grape_variety": "Chenin Blanc",
+        "wine_type": "WH", "region": "Swartland", "country": "ZA",
+        "category": "DR",
+    }, "GBP")
+    assert entry["grape"] == "Chenin Blanc"
+    assert entry["region"] == "Swartland"
+    assert entry["country"] == "ZA"
+    assert entry["category"] == "DR"

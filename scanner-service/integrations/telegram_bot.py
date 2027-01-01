@@ -36,6 +36,7 @@ from telegram.ext import (
 
 from integrations.card_store import CardStore, StoreError
 from integrations.cellar_facts import fold as _fold_stock, resolve_storage
+from integrations.grok_vision import wine_fields_consistent
 
 logger = logging.getLogger(__name__)
 
@@ -2449,11 +2450,20 @@ def _wine_label(w: dict) -> str:
     """Name plus vintage, without doubling it up.
 
     Wine-list entries are usually printed "Producer Cuvee 2022", so appending
-    the parsed vintage again gives "... 2022 2022".
+    the parsed vintage again gives "... 2022 2022". A partial read (producer
+    only, or the model marked it partial) is shown honestly rather than as a
+    invented cuvée.
     """
     name = (w.get("name") or "").strip()
+    producer = (w.get("producer") or "").strip()
     vintage = w.get("vintage")
-    if vintage and str(vintage) not in name:
+    partial = (w.get("legibility") or "").lower() == "partial" or (
+        not name and bool(producer)
+    )
+    if partial:
+        shown = producer or name or "This bottle"
+        return f"{shown} \u2014 couldn't read the rest"
+    if vintage and name and str(vintage) not in name:
         return f"{name} {vintage}"
     return name
 
@@ -2556,18 +2566,93 @@ def _clip(text: str, n: int) -> str:
     return cut + "\u2026"
 
 
-def _winelist_title(n: int, scene: str) -> str:
+def _winelist_title(n: int, scene: str, unreadable: int = 0) -> str:
     plural = "s" if n != 1 else ""
     if scene == "shelf":
-        return f"\U0001F6D2 <b>Spotted {n} wine{plural} on the shelf</b>"
-    if scene == "bottles":
-        return f"\U0001F377 <b>Spotted {n} wine{plural}</b>"
-    return f"\U0001F4CB <b>Read {n} wine{plural}</b>"
+        base = f"\U0001F6D2 <b>Spotted {n} wine{plural} on the shelf</b>"
+    elif scene == "bottles":
+        base = f"\U0001F377 <b>Spotted {n} wine{plural}</b>"
+    else:
+        base = f"\U0001F4CB <b>Read {n} wine{plural}</b>"
+    if unreadable:
+        extra = (
+            f" \u00b7 {unreadable} too blurred to read"
+            if unreadable != 1
+            else " \u00b7 1 too blurred to read"
+        )
+        return base + extra
+    return base
+
+
+def _winelist_unreadable(data: dict) -> int:
+    try:
+        return max(0, int(data.get("unreadable_count") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pick_wine(data: dict, wines: list | None = None) -> dict | None:
+    """The recommended bottle, by index when we have one, else by name."""
+    wines = wines if wines is not None else (data.get("wines") or [])
+    rec = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else None
+    if not rec or not wines:
+        return None
+    def _ok(wine: dict) -> bool:
+        if (wine.get("legibility") or "readable").lower() != "readable":
+            return False
+        return bool((wine.get("name") or "").strip())
+
+    idx = rec.get("index")
+    if isinstance(idx, int) and 0 <= idx < len(wines) and _ok(wines[idx]):
+        return wines[idx]
+    name = (rec.get("name") or "").strip().lower()
+    if not name:
+        return None
+    for wine in wines:
+        if (wine.get("name") or "").strip().lower() == name and _ok(wine):
+            return wine
+    return None
+
+
+def _alternate_wines(data: dict, wines: list, chosen: dict | None) -> list:
+    """Alternates by stored index (or name, for older cached lists)."""
+    found = []
+    seen = set()
+    rec = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else None
+    pick_idx = rec.get("index") if rec else None
+    for item in data.get("alternates") or []:
+        idx = None
+        if isinstance(item, int):
+            idx = item
+        elif isinstance(item, dict) and isinstance(item.get("index"), int):
+            idx = item["index"]
+        elif isinstance(item, str):
+            needle = item.strip().lower()
+            idx = next(
+                (i for i, w in enumerate(wines)
+                 if (w.get("name") or "").strip().lower() == needle),
+                None,
+            )
+        if idx is None or not (0 <= idx < len(wines)) or idx in seen:
+            continue
+        if idx == pick_idx:
+            continue
+        wine = wines[idx]
+        if chosen is not None and wine is chosen:
+            continue
+        seen.add(idx)
+        found.append(wine)
+        if len(found) == 3:
+            break
+    return found
 
 
 def _winelist_index(wines: list, wine: dict | None) -> int | None:
     if not wine:
         return None
+    for i, other in enumerate(wines):
+        if other is wine:
+            return i
     name = (wine.get("name") or "").lower()
     for i, other in enumerate(wines):
         if (other.get("name") or "").lower() == name:
@@ -2578,7 +2663,27 @@ def _winelist_index(wines: list, wine: dict | None) -> int | None:
 def _is_pick(w: dict, pick: dict | None) -> bool:
     if not pick:
         return False
+    if w is pick:
+        return True
     return (w.get("name") or "").lower() == (pick.get("name") or "").lower()
+
+
+def _winelist_intent_wines(data: dict) -> list:
+    """Compact list-read rows for TasteIntent. No chat ids."""
+    rows = []
+    for wine in (data.get("wines") or [])[:20]:
+        rows.append({
+            "name": (wine.get("name") or "")[:120],
+            "producer": (wine.get("producer") or "")[:80],
+            "country": (wine.get("country") or "")[:8],
+            "grape": (wine.get("grape") or wine.get("grape_variety") or "")[:80],
+            "region": (wine.get("region") or "")[:80],
+            "vintage": wine.get("vintage"),
+            "wine_type": wine.get("wine_type") or "",
+            "legibility": wine.get("legibility") or "",
+            "confidence": wine.get("confidence"),
+        })
+    return rows
 
 
 def _wine_action_row(idx: int, w: dict, *, pick: dict | None = None,
@@ -2590,7 +2695,10 @@ def _wine_action_row(idx: int, w: dict, *, pick: dict | None = None,
     """
     star = "\u2B50 " if _is_pick(w, pick) else ""
     owned = " \U0001F3E0" if w.get("already_owned") else ""
-    more = f"{star}{idx}. {_clip(_wine_label(w), 28)}{owned}"
+    label = _wine_label(w)
+    # Partial rows need the honest suffix; 28 chars ate "couldn't read the rest".
+    limit = 48 if "couldn't read" in label else 28
+    more = f"{star}{idx}. {_clip(label, limit)}{owned}"
     origin = "p" if from_pick else "l"
     return [
         InlineKeyboardButton(
@@ -2653,6 +2761,15 @@ def build_winelist_view(data: dict, page: int = 0,
     scene = _scene(data)
 
     if not wines:
+        unread = _winelist_unreadable(data)
+        if unread:
+            n = f"{unread} bottle" if unread == 1 else f"{unread} bottles"
+            return (
+                f"\U0001F4CB I could see {n} but couldn't read them.\n\n"
+                "Try a closer, straighter shot with the names in focus — or "
+                "type a producer and name and I'll look it up.",
+                InlineKeyboardMarkup([]),
+            )
         return (
             "\U0001F4CB I couldn't read any wines off that.\n\n"
             "Try a straighter shot with the names in focus — or send one bottle "
@@ -2666,14 +2783,13 @@ def build_winelist_view(data: dict, page: int = 0,
             per_page=per_page, from_pick=from_pick,
         )
 
-    by_name = {(w.get("name") or "").lower(): w for w in wines}
-    pick = data.get("recommendation") or {}
-    chosen = by_name.get((pick.get("name") or "").lower())
+    pick = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else {}
+    chosen = _pick_wine(data, wines)
     compact = len(wines) <= per_page
 
     if not show_all:
         return _build_winelist_pick(
-            data, wines, chosen, pick, currency, scene,
+            data, wines, chosen, pick or {}, currency, scene,
             per_page=per_page, compact=compact,
         )
 
@@ -2684,7 +2800,7 @@ def build_winelist_view(data: dict, page: int = 0,
 
 def _build_winelist_pick(data, wines, chosen, pick, currency, scene,
                          per_page, compact) -> tuple[str, InlineKeyboardMarkup]:
-    lines = [_winelist_title(len(wines), scene)]
+    lines = [_winelist_title(len(wines), scene, _winelist_unreadable(data))]
     if chosen:
         emoji = WINE_TYPE_EMOJI.get(chosen.get("wine_type", ""), "\U0001F377")
         lines.append(f"\n\u2B50 <b>I'd go for: {_wine_label(chosen)}</b>")
@@ -2699,12 +2815,16 @@ def _build_winelist_pick(data, wines, chosen, pick, currency, scene,
         )
         if price:
             lines.append(f"   \U0001F4B7 {price}")
+    elif not any(
+        (w.get("legibility") or "readable") == "readable" and (w.get("name") or "").strip()
+        for w in wines
+    ):
+        lines.append(
+            "\nI couldn't read any of these well enough to recommend one. "
+            "A closer photo of a bottle, or type the name, and I'll look it up."
+        )
 
-    alternates = [
-        next((w for w in wines if (w.get("name") or "").lower() == (n or "").lower()), None)
-        for n in (data.get("alternates") or [])
-    ]
-    alternates = [w for w in alternates if w and w is not chosen][:3]
+    alternates = _alternate_wines(data, wines, chosen)
     if alternates:
         lines.append("\n<b>Also worth it:</b>")
         for w in alternates:
@@ -2755,7 +2875,7 @@ def _build_winelist_page(data, wines, chosen, currency, scene, page,
     page = max(0, min(page, total_pages - 1))
     start = page * per_page
     slice_wines = wines[start:start + per_page]
-    lines = [_winelist_title(len(wines), scene)]
+    lines = [_winelist_title(len(wines), scene, _winelist_unreadable(data))]
 
     keyboard = [
         _wine_action_row(start + i + 1, w, pick=chosen, from_pick=False)
@@ -2782,7 +2902,7 @@ def _build_winelist_detail(data, wines, index, currency, scene,
     w = wines[index]
     emoji = WINE_TYPE_EMOJI.get(w.get("wine_type", ""), "\U0001F377")
     lines = [
-        _winelist_title(len(wines), scene),
+        _winelist_title(len(wines), scene, _winelist_unreadable(data)),
         f"\n{emoji} <b>{index + 1}. {_wine_label(w)}</b>",
     ]
     bits = []
@@ -2792,13 +2912,21 @@ def _build_winelist_detail(data, wines, index, currency, scene,
     wt = WINE_TYPES.get(w.get("wine_type", ""), "")
     if wt:
         bits.append(wt)
+    grape = (w.get("grape") or w.get("grape_variety") or "").strip()
+    if grape:
+        bits.append(grape)
+    region = (w.get("region") or "").strip()
+    if region:
+        bits.append(region)
     if bits:
         lines.append(" · ".join(bits))
     body = (w.get("detail") or w.get("note") or "").strip()
     if body:
         lines.append(f"\n{body}")
-    rec = data.get("recommendation") or {}
-    if rec.get("why") and (rec.get("name") or "").lower() == (w.get("name") or "").lower():
+    rec = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else {}
+    rec = rec or {}
+    chosen = _pick_wine(data, wines)
+    if rec.get("why") and chosen is w:
         lines.append(f"\n\u2B50 <i>{rec['why']}</i>")
     price = _price_str(
         w.get("list_price"), w.get("retail_price"), currency, scene,
@@ -2835,34 +2963,49 @@ def list_entry_from_label(data: dict, currency: str = "") -> dict:
     if not isinstance(retail, (int, float)):
         retail = data.get("retail_price")
         retail_currency = currency
+    grape = data.get("grape") or data.get("grape_variety") or ""
     return {
         "name": data.get("name") or "Unknown",
         "producer": data.get("producer") or "",
         "vintage": data.get("vintage"),
         "wine_type": data.get("wine_type") or "",
+        "grape": grape,
+        "region": data.get("region") or "",
+        "country": data.get("country") or "",
+        "category": data.get("category") or "",
         "note": _clip(note, 110),
         "detail": _clip(detail, 400),
         "list_price": _as_money(data.get("list_price")),
         "retail_price": retail if isinstance(retail, (int, float)) else None,
         "retail_currency": retail_currency or None,
         "already_owned": False,
+        "legibility": "readable",
+        "confidence": 1.0,
     }
 
 
 def list_entry_from_cellar(wine: dict) -> dict:
     raw = (wine.get("comment") or "").strip()
     note = raw.split(". ")[0] if raw else ""
+    grapes = wine.get("grapes") if isinstance(wine.get("grapes"), list) else []
+    grape = wine.get("grape") or (grapes[0] if grapes else "") or ""
     return {
         "name": wine.get("name") or "Unknown",
         "producer": wine.get("producer") or "",
         "vintage": wine.get("vintage"),
         "wine_type": wine.get("wine_type") or "",
+        "grape": grape,
+        "region": wine.get("region") or "",
+        "country": wine.get("country") or "",
+        "category": wine.get("category") or "",
         "note": _clip(note, 110),
         "detail": _clip(raw, 400),
         "list_price": None,
         "retail_price": wine.get("market_price") if isinstance(wine.get("market_price"), (int, float)) else None,
         "retail_currency": wine.get("market_price_currency") or None,
         "already_owned": True,
+        "legibility": "readable",
+        "confidence": 1.0,
     }
 
 
@@ -2887,16 +3030,45 @@ def _names_match_pick(wine: dict, rec_name: str, extra: str = "") -> bool:
 
 
 def apply_winelist_correction(data: dict, index: int, entry: dict, old_name: str = "") -> bool:
-    """Replace wines[index] and retarget the recommendation if it was that bottle."""
+    """Replace wines[index] and retarget the recommendation if it was that bottle.
+
+    The stale pick reason is cleared here. The caller fills a new why when
+    this was the pick. Alternates are matched by index, not by the old name.
+    A shelf/menu price on the original slot is kept unless the new lookup
+    actually saw a printed price.
+    """
     wines = data.get("wines") or []
     if not (0 <= index < len(wines)):
         return False
     old = wines[index]
     rec = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else None
-    was_pick = bool(rec) and _names_match_pick(old, rec.get("name") or "", old_name)
+    was_pick = False
+    if rec:
+        if rec.get("index") == index:
+            was_pick = True
+        else:
+            was_pick = _names_match_pick(old, rec.get("name") or "", old_name)
+    if entry.get("list_price") is None and isinstance(old.get("list_price"), (int, float)):
+        entry["list_price"] = old["list_price"]
+    entry.setdefault("legibility", "readable")
     wines[index] = entry
     if was_pick and rec is not None:
         rec["name"] = entry.get("name") or rec.get("name")
+        rec["index"] = index
+        rec["why"] = None
+    alts = data.get("alternates")
+    if isinstance(alts, list):
+        for i, alt in enumerate(alts):
+            if isinstance(alt, int):
+                continue
+            if isinstance(alt, str) and _names_match_pick(old, alt, old_name):
+                alts[i] = index
+            elif isinstance(alt, dict) and (
+                alt.get("index") == index
+                or _names_match_pick(old, alt.get("name") or "", old_name)
+            ):
+                alt["name"] = entry.get("name") or alt.get("name")
+                alt["index"] = index
     return True
 
 
@@ -3423,6 +3595,7 @@ class TelegramBotHandler:
         self._identity_callback = None
         self._label_fast_refs = True
         self._winelist_callback = None
+        self._winelist_pick_why = None
         self._identify_callback = None
         self._correct_callback = None
         self._label_analyse = None
@@ -3505,6 +3678,11 @@ class TelegramBotHandler:
         """Set the callback that reads a wine list photo.
         Called with (photo_bytes, cellar_summary, currency, country)."""
         self._winelist_callback = callback
+
+    def set_winelist_pick_why_callback(self, callback: Callable):
+        """Rewrite the pick reason after a list correction.
+        Called with (wine_dict, cellar_summary). Returns a sentence or None."""
+        self._winelist_pick_why = callback
 
     def set_identify_callback(self, callback: Callable):
         """Set the callback that identifies one wine from a typed name.
@@ -4068,6 +4246,9 @@ class TelegramBotHandler:
             except Exception:
                 pass
             await router.abandon(chat_id)
+        store = getattr(self, "_winelist_corrections", None)
+        if store and store.pop(str(chat_id), None):
+            logger.info("[winelist] dropped pending correction (moved on)")
         return naming
 
     def _naming_in_progress(self, chat_id: str) -> bool:
@@ -10508,22 +10689,37 @@ class TelegramBotHandler:
         except Exception:
             cellar = []
         mark_owned_wines(list_entry["data"], cellar)
+        rec = list_entry["data"].get("recommendation")
+        was_pick = isinstance(rec, dict) and rec.get("index") == pending["index"]
+        if was_pick and rec is not None:
+            rec["why"] = None
+            why = await self._winelist_pick_why_for(api, entry)
+            if why:
+                rec["why"] = why
         photo = list_entry.get("photo")
         wines = list_entry["data"].get("wines") or []
         new_label = _wine_label(entry)
         logger.info(
-            f"[winelist] corrected #{pending['index'] + 1} "
-            f"{pending.get('wrong_name')!r} → {new_label!r}"
+            "[winelist] corrected #%s %r → %r",
+            pending["index"] + 1,
+            pending.get("wrong_name"),
+            new_label,
         )
-        banner = f"Updated #{pending['index'] + 1} to <b>{new_label}</b>."
+        self._record_winelist_correction(
+            api, list_entry, pending["index"],
+            pending.get("wrong_name") or "", new_label,
+        )
+        banner = f"Updated #{pending['index'] + 1} to <b>{html.escape(new_label)}</b>."
         bot = update.get_bot()
         chat_id, _, _msg_id = pending["list_key"].partition(":")
+        intent_id = list_entry.get("intent_id")
         await self._retire_winelist_message(bot, pending["list_key"])
         compact = len(wines) <= WINELIST_PER_PAGE
         await self._send_winelist(
             bot, chat_id, list_entry["data"], photo=photo, banner=banner,
             show_all=not compact,
             page=pending["index"] // WINELIST_PER_PAGE,
+            intent_id=intent_id,
         )
 
     async def _maybe_correct_winelist_photo(self, update, photo_data: bytes) -> bool:
@@ -10547,14 +10743,32 @@ class TelegramBotHandler:
         except Exception as e:
             logger.error(f"[winelist] correction photo failed: {e}")
             data = None
+        if data and data.get("type") == "winelist":
+            self._winelist_corrections.pop(str(update.effective_chat.id), None)
+            logger.info("[winelist] new list photo during pending correction")
+            if not self._winelist_callback:
+                await status.edit_text(
+                    "\U0001F4CB That looks like a wine list, but list reading "
+                    "isn't configured here."
+                )
+                return True
+            await self._handle_wine_list(status, photo_data, update=update)
+            return True
         if not data or data.get("type") != "label" or not data.get("name"):
             await status.edit_text(
                 "I need a closer shot of that one bottle — or type the producer and name."
             )
             return True
+        entry = list_entry_from_label(data, currency)
+        if not wine_fields_consistent(entry):
+            await status.edit_text(
+                "That doesn't line up — the grape and colour don't match. "
+                "Try the producer and name again, or send a closer photo."
+            )
+            return True
         await status.delete()
         await self._finish_winelist_correction(
-            update, list_entry_from_label(data, currency), pending["wrong_name"],
+            update, entry, pending["wrong_name"],
         )
         return True
 
@@ -10606,9 +10820,16 @@ class TelegramBotHandler:
                 "I couldn't place that name. Try a closer photo of the bottle."
             )
             return True
+        entry = list_entry_from_label(data, currency)
+        if not wine_fields_consistent(entry):
+            await status.edit_text(
+                "That doesn't line up — the grape and colour don't match. "
+                "Try the producer and name again, or send a closer photo."
+            )
+            return True
         await status.delete()
         await self._finish_winelist_correction(
-            update, list_entry_from_label(data, currency), pending["wrong_name"],
+            update, entry, pending["wrong_name"],
         )
         return True
 
@@ -10628,7 +10849,8 @@ class TelegramBotHandler:
             logger.warning(f"[winelist] could not retire list message: {e}")
 
     async def _send_winelist(self, bot, chat_id, data: dict, *, photo=None,
-                             banner: str = "", page: int = 0, show_all: bool = False):
+                             banner: str = "", page: int = 0, show_all: bool = False,
+                             intent_id=None):
         """Post a fresh list card at the bottom of the chat and cache it."""
         text, keyboard = build_winelist_view(data, page=page, show_all=show_all)
         if banner:
@@ -10641,6 +10863,7 @@ class TelegramBotHandler:
         )
         self._winelists[f"{chat_id}:{msg.message_id}"] = {
             "data": data, "time": time.time(), "photo": photo,
+            "intent_id": intent_id,
         }
         self._sweep_winelists()
         return msg
@@ -10649,6 +10872,8 @@ class TelegramBotHandler:
         """Read a multi-wine photo and recommend from it against their cellar."""
         api = self._get_api(update)
         chat_id = update.effective_chat.id if update else None
+        if chat_id is not None:
+            self._winelist_corrections.pop(str(chat_id), None)
         currency = self._currency_for(chat_id)
         country = self._country_for(chat_id)
 
@@ -10670,6 +10895,9 @@ class TelegramBotHandler:
         except Exception as e:
             logger.warning(f"[taste] could not load snapshot for winelist: {e}")
 
+        # summary is for the text-only pick inside analyse_wine_list, not
+        # the vision transcription — a Cabernet drinker must not turn a
+        # Chenin label into Cabernet.
         try:
             data = await loop.run_in_executor(
                 None,
@@ -10692,38 +10920,97 @@ class TelegramBotHandler:
         owned_hits = mark_owned_wines(data, wines)
         if owned_hits:
             logger.info(f"[winelist] {owned_hits} wine(s) already owned")
-        logger.info(f"[winelist] scene={_scene(data)}")
+        logger.info(
+            "[winelist] scene=%s unreadable=%s",
+            _scene(data), data.get("unreadable_count") or 0,
+        )
+        for i, wine in enumerate(data.get("wines") or []):
+            logger.info(
+                "[winelist] #%s name=%r producer=%r legibility=%s confidence=%s",
+                i + 1,
+                wine.get("name") or "",
+                wine.get("producer") or "",
+                wine.get("legibility"),
+                wine.get("confidence"),
+            )
 
         rec = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else None
-        wines_payload = []
-        for w in (data.get("wines") or [])[:20]:
-            wines_payload.append({
-                "name": (w.get("name") or "")[:120],
-                "producer": (w.get("producer") or "")[:80],
-                "country": (w.get("country") or "")[:8],
-                "grape": (w.get("grape") or w.get("grape_variety") or "")[:80],
-            })
+        intent_id = None
         try:
-            await loop.run_in_executor(
+            recorded = await loop.run_in_executor(
                 None,
                 functools.partial(
                     api.record_intent, "winelist",
-                    wines=wines_payload,
-                    scene=_scene(data),
-                    recommendation=rec,
+                    payload={
+                        "scene": _scene(data),
+                        "wines": _winelist_intent_wines(data),
+                        "recommendation": rec,
+                        "unreadable_count": data.get("unreadable_count") or 0,
+                        "corrections": [],
+                    },
                 ),
             )
+            if isinstance(recorded, dict):
+                intent_id = recorded.get("intent_id")
         except Exception as e:
             logger.warning(f"[taste] winelist intent failed: {e}")
 
         key = f"{status_msg.chat_id}:{status_msg.message_id}"
         self._winelists[key] = {
             "data": data, "time": time.time(), "photo": photo_data,
+            "intent_id": intent_id,
         }
         self._sweep_winelists()
 
         text, keyboard = build_winelist_view(data)
         await status_msg.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
+
+    async def _winelist_pick_why_for(self, api, wine: dict) -> str | None:
+        if not self._winelist_pick_why:
+            return None
+        summary = ""
+        try:
+            loop = asyncio.get_running_loop()
+            taste = await loop.run_in_executor(None, api.get_taste)
+            if taste and taste.get("summary"):
+                summary = taste["summary"]
+        except Exception as e:
+            logger.warning("[taste] could not load snapshot for pick-why: %s", e)
+        if not summary:
+            try:
+                cellar = api.list_all_wines()
+            except Exception:
+                cellar = []
+            summary = build_cellar_summary(cellar)
+        try:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                None,
+                functools.partial(self._winelist_pick_why, wine, summary),
+            )
+        except Exception as e:
+            logger.error("[winelist] pick-why failed: %s", e)
+            return None
+
+    def _record_winelist_correction(self, api, list_entry: dict, index: int,
+                                    old_name: str, new_name: str) -> None:
+        data = list_entry.get("data") or {}
+        corrections = data.setdefault("corrections", [])
+        corrections.append({
+            "index": index, "old": old_name, "new": new_name,
+        })
+        intent_id = list_entry.get("intent_id")
+        if not intent_id:
+            return
+        rec = data.get("recommendation") if isinstance(data.get("recommendation"), dict) else None
+        try:
+            api.update_intent(intent_id, {
+                "wines": _winelist_intent_wines(data),
+                "recommendation": rec,
+                "corrections": corrections,
+            })
+        except Exception as e:
+            logger.warning("[taste] winelist correction intent failed: %s", e)
 
     def _sweep_winelists(self):
         """Drop read lists past their TTL — they hold a full parsed menu."""

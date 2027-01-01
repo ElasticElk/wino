@@ -15,8 +15,15 @@ from integrations.chat_models import _responses_text, _trailing_json
 logger = logging.getLogger(__name__)
 
 GROK_MODEL = "grok-4.3"
+# Text-only pick after a list read. Same non-reasoning model as chat
+# recommend: ~1-2s, so the extra call stays inside the old ~21s budget
+# (vision is still the ~17s part).
+WINELIST_RECOMMEND_MODEL = "grok-4.20-0309-non-reasoning"
+WINELIST_RECOMMEND_TIMEOUT = 12
+WINELIST_PICK_WHY_TIMEOUT = 8
 TRIAGE_TIMEOUT = 60
 IDENTITY_TIMEOUT = 20
+WINELIST_LEGIBILITIES = ("readable", "partial", "unreadable")
 
 # Italian and Australian labels are often set in capitals. A cellar entry is not.
 NAME_STYLE = (
@@ -347,29 +354,28 @@ def build_triage_prompt(target_currency: str = "USD", target_country: str = "") 
 Return ONLY the JSON object, no markdown, no explanation."""
 
 
-def build_winelist_prompt(cellar_summary: str, target_currency: str = "USD",
+def build_winelist_prompt(target_currency: str = "USD",
                           target_country: str = "") -> str:
-    """Read every wine in a multi-wine photo and recommend from it.
+    """Transcribe wines visible in a multi-wine photo. Do not recommend.
 
     Covers restaurant lists, shop shelves, and several labels in one shot.
-    Those are different scenes: only a menu or a shelf tag has an offered
+    Identification is legible-only: a field that is not printed or not
+    readable must be null. Never infer grape, cuvée or vintage from the
+    producer (or from what that producer is "known for"). Taste belongs in
+    a later text-only call, not here.
+
+    Those scenes differ on price: only a menu or a shelf tag has an offered
     price. Inventing a "list price" for unlabeled bottles is the failure
-    mode this prompt is built to prevent.
+    mode the price rules prevent.
 
     Deliberately no per-wine web search: twenty wines with a live lookup each
     would take minutes, and this gets used while standing in a shop or holding
-    a menu. Model knowledge gives serviceable one-liners and ballpark retail
-    instantly; the accurate lookup stays reserved for wines actually added.
+    a menu. Model knowledge may fill note/detail and ballpark retail only
+    after the wine is actually identified from visible text.
     """
     location = _location_phrase(target_country)
-    cellar = cellar_summary or "(their cellar is empty — no preferences to go on yet)"
-    return f"""You are a sommelier looking at a photo of wines for a friend.
-
-Read every wine you can make out. For each:
-  note   — one line, about 15–20 words (aromas and style). If there are
-           many wines, keep this tighter rather than skipping wines.
-  detail — two short sentences: grape/region, and how it drinks / who it's
-           for. Omit detail on a very long list if you must; note is required.
+    return f"""You are reading wines from a photo. Transcribe. Do not recommend.
+Do not use anyone's taste, cellar, or drinking history. There is none here.
 
 First classify the SCENE — this is required:
   "menu"    — a restaurant wine list, printed menu, or screenshot of a list
@@ -379,12 +385,30 @@ First classify the SCENE — this is required:
               no price tags (a table, a tasting lineup, supermarket labels
               without readable prices). This is NOT a wine list.
 
-Here is what they already drink at home:
-{cellar}
+For each bottle, row or tag you can see, first transcribe ONLY the words
+that are actually visible (producer, cuvée/name, grape, vintage, wine type,
+region, price). Then fill the fields from that transcription.
 
-Recommend ONE wine from the photo they would most enjoy, and say why in one
-sentence that refers to their taste. Then name up to three others worth a look.
-Flag any wine they already own.
+ABSOLUTE RULES — identification:
+  - If a field is not printed, or you cannot read it, it MUST be null.
+  - Never infer grape, cuvée/name, vintage, region or wine type from the
+    producer alone, from a typical bottling, or from what that producer is
+    known for. A producer who makes Chenin Blanc must not become a Cabernet
+    just because Cabernet is common.
+  - Never invent a cuvée to complete a producer. Partial is honest.
+  - vintage is null unless the year (or NV) is visible. Do not guess a year.
+  - grape is the grape printed on the label/tag/menu, else null.
+  - name is the cuvée as printed, else null (producer alone is not a name).
+
+legibility (required):
+  "readable"   — enough of the cuvée/name is visible to identify this wine
+  "partial"    — some text is visible (often just the producer); the rest is not
+  "unreadable" — a bottle/row is there but no identifying text can be read
+confidence: 0.0–1.0 how sure you are of the visible text (not of a guess).
+
+note / detail: only when legibility is "readable". Otherwise null.
+retail_price: only when the wine is identified (readable). Partial and
+unreadable must have retail_price null.
 
 Prices:
   list_price   — ONLY a number actually printed in the photo next to that
@@ -406,25 +430,319 @@ Return ONLY this JSON, no markdown:
   "scene": "bottles",
   "wines": [
     {{
-      "name": "Wine name as printed",
-      "producer": "Producer if shown",
-      "vintage": 2022,
-      "wine_type": "RE/WH/RO/SP/DE/FO/OR",
-      "note": "One line, 15–20 words",
-      "detail": "Two short sentences.",
+      "visible_text": "words actually readable, or null",
+      "legibility": "readable",
+      "confidence": 0.8,
+      "name": null,
+      "producer": null,
+      "grape": null,
+      "vintage": null,
+      "wine_type": "RE/WH/RO/SP/DE/FO/OR or null",
+      "region": null,
+      "note": null,
+      "detail": null,
       "list_price": null,
-      "retail_price": 16,
+      "retail_price": null,
       "already_owned": false
     }}
   ],
-  "recommendation": {{"name": "Exact name from the photo", "why": "One sentence referring to their taste"}},
-  "alternates": ["Exact name", "Exact name"],
+  "unreadable_count": 0,
   "currency": "{target_currency}",
   "retail_currency": "{target_currency}"
 }}
 
 If the photo is too blurred or cropped to read any wine, return
-{{"type": "winelist", "scene": "bottles", "wines": [], "recommendation": null, "alternates": []}}."""
+{{"type": "winelist", "scene": "bottles", "wines": [], "unreadable_count": 0}}."""
+
+
+def build_winelist_recommend_prompt(wines: list, cellar_summary: str = "") -> str:
+    """Pick from wines that were already identified. Taste belongs here only."""
+    cellar = cellar_summary or "(their cellar is empty — no preferences to go on yet)"
+    lines = []
+    for item in wines:
+        if isinstance(item, tuple) and len(item) == 2:
+            idx, w = item
+        else:
+            idx, w = item.get("index"), item
+        lines.append(_winelist_wine_line(idx, w))
+    listed = "\n".join(lines) or "(none)"
+    return f"""You are a sommelier. These wines were already read from a photo.
+Only pick from this list. Do not add wines. Do not rename them. Do not
+guess a grape or cuvée that is not listed.
+
+Taste profile:
+{cellar}
+
+Wines (index as listed):
+{listed}
+
+Recommend ONE they would most enjoy. why is one sentence that refers to
+their taste. alternates are up to three other indices from this list.
+
+Return ONLY this JSON, no markdown:
+{{"recommendation": {{"index": 0, "name": "exact name from the list", "why": "One sentence"}}, "alternates": [1, 2]}}"""
+
+
+def build_winelist_pick_why_prompt(wine: dict, cellar_summary: str = "") -> str:
+    """Rewrite the pick reason after a correction. The wine is already chosen."""
+    cellar = cellar_summary or "(their cellar is empty — no preferences to go on yet)"
+    line = _winelist_wine_line(0, wine)
+    return f"""You are a sommelier. The pick is this wine (already chosen):
+{line}
+
+Taste profile:
+{cellar}
+
+Write one sentence saying why they might enjoy it, referring to their
+taste. Do not invent facts that are not listed. Do not pick a different wine.
+
+Return ONLY this JSON, no markdown:
+{{"why": "One sentence"}}"""
+
+
+def _winelist_wine_line(idx, wine: dict) -> str:
+    wine = wine or {}
+    bits = [
+        (wine.get("name") or "").strip() or "(unnamed)",
+        (wine.get("producer") or "").strip(),
+        (wine.get("grape") or wine.get("grape_variety") or "").strip(),
+        str(wine.get("vintage") or "").strip(),
+        (wine.get("wine_type") or "").strip(),
+        (wine.get("region") or "").strip(),
+    ]
+    body = " · ".join(b for b in bits if b)
+    note = (wine.get("note") or "").strip()
+    if note:
+        body = f"{body} — {note}"
+    return f"[{idx}] {body}"
+
+
+def _blank_to_none(value):
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
+def _wine_colour_from_text(*parts: str) -> str | None:
+    """'white' or 'red' if a known grape phrase is present, else None.
+
+    Longer names win so Pinot Gris is not Pinot Noir. Sparkling / rosé /
+    dessert styles are not a colour here — callers skip those types.
+    """
+    blob = " ".join((p or "") for p in parts).lower()
+    if not blob.strip():
+        return None
+    for name in sorted(_WHITE_GRAPE_PHRASES, key=len, reverse=True):
+        if name in blob:
+            return "white"
+    for name in sorted(_RED_GRAPE_PHRASES, key=len, reverse=True):
+        if name in blob:
+            return "red"
+    return None
+
+
+_WHITE_GRAPE_PHRASES = (
+    "chenin blanc", "sauvignon blanc", "pinot grigio", "pinot gris",
+    "gewurztraminer", "gewürztraminer", "gruner veltliner", "grüner veltliner",
+    "chenin", "chardonnay", "riesling", "viognier", "semillon", "sémillon",
+    "albarino", "albariño", "verdelho", "muscat", "chasselas", "colombard",
+)
+_RED_GRAPE_PHRASES = (
+    "cabernet sauvignon", "cabernet franc", "cabernet", "pinot noir", "pinotage",
+    "sangiovese", "tempranillo", "nebbiolo", "zinfandel", "mourvedre",
+    "mourvèdre", "grenache", "carignan", "cinsault", "cinsaut",
+    "merlot", "syrah", "shiraz", "malbec",
+)
+
+
+def wine_fields_consistent(entry: dict | None) -> bool:
+    """False when a white grape is typed as red (or the reverse).
+
+    Missing grape or type is allowed. Rosé, sparkling, dessert, fortified
+    and orange may use either colour of grape.
+    """
+    entry = entry or {}
+    wt = (entry.get("wine_type") or "").strip().upper()
+    if wt not in {"RE", "WH"}:
+        return True
+    colour = _wine_colour_from_text(
+        entry.get("grape") or "",
+        entry.get("grape_variety") or "",
+        entry.get("name") or "",
+    )
+    if colour == "white" and wt == "RE":
+        return False
+    if colour == "red" and wt == "WH":
+        return False
+    return True
+
+
+def readable_winelist_entries(data: dict) -> list[tuple[int, dict]]:
+    """(index, wine) pairs that are identified enough to recommend from."""
+    out = []
+    for i, wine in enumerate(data.get("wines") or []):
+        if not isinstance(wine, dict):
+            continue
+        if (wine.get("legibility") or "readable").lower() != "readable":
+            continue
+        if not (wine.get("name") or "").strip():
+            continue
+        out.append((i, wine))
+    return out
+
+
+def normalize_winelist_read(data: dict | None) -> dict:
+    """Clamp a vision list-read to visible fields. Drops a sneaked-in pick."""
+    data = dict(data or {})
+    wines = []
+    unread_in_list = 0
+    for raw in data.get("wines") or []:
+        if not isinstance(raw, dict):
+            continue
+        wine = dict(raw)
+        name = (wine.get("name") or "").strip()
+        producer = (wine.get("producer") or "").strip()
+        wine["name"] = name
+        wine["producer"] = producer
+        grape = _blank_to_none(wine.get("grape") or wine.get("grape_variety"))
+        wine["grape"] = grape
+        wine["region"] = _blank_to_none(wine.get("region"))
+        wine["country"] = _blank_to_none(wine.get("country"))
+        wt = (wine.get("wine_type") or "").strip().upper()
+        wine["wine_type"] = wt if wt in VALID_WINE_TYPES else None
+        vintage = wine.get("vintage")
+        if isinstance(vintage, str) and vintage.strip().upper() == "NV":
+            wine["vintage"] = None
+        elif vintage in (None, ""):
+            wine["vintage"] = None
+        else:
+            try:
+                wine["vintage"] = int(vintage)
+            except (TypeError, ValueError):
+                wine["vintage"] = None
+        leg = (wine.get("legibility") or "").strip().lower()
+        if leg not in WINELIST_LEGIBILITIES:
+            if name:
+                leg = "readable"
+            elif producer:
+                leg = "partial"
+            else:
+                leg = "unreadable"
+        if leg == "readable" and not name:
+            leg = "partial" if producer else "unreadable"
+        if not name and not producer:
+            leg = "unreadable"
+        wine["legibility"] = leg
+        try:
+            conf = float(wine.get("confidence"))
+            wine["confidence"] = max(0.0, min(1.0, conf))
+        except (TypeError, ValueError):
+            wine["confidence"] = None
+        if leg != "readable":
+            wine["note"] = None
+            wine["detail"] = None
+            wine["retail_price"] = None
+        if leg == "unreadable":
+            unread_in_list += 1
+        wines.append(wine)
+    reported = data.get("unreadable_count")
+    try:
+        reported = int(reported)
+    except (TypeError, ValueError):
+        reported = 0
+    data["wines"] = wines
+    data["unreadable_count"] = max(unread_in_list, reported)
+    # Identification must not carry a taste-shaped pick.
+    data["recommendation"] = None
+    data["alternates"] = []
+    return data
+
+
+def bind_winelist_recommendation(data: dict, rec_payload: dict | None) -> dict:
+    """Attach a pick by index among readable wines. Names follow the list."""
+    data = data or {}
+    wines = data.get("wines") or []
+    readable = {i for i, _ in readable_winelist_entries(data)}
+    rec = None
+    alts_raw = []
+    if isinstance(rec_payload, dict):
+        rec = rec_payload.get("recommendation")
+        if rec is None and rec_payload.get("name"):
+            rec = rec_payload
+        alts_raw = rec_payload.get("alternates") or []
+    idx = _winelist_rec_index(rec, wines, readable)
+    if idx is None:
+        data["recommendation"] = None
+        data["alternates"] = []
+        return data
+    why = ""
+    if isinstance(rec, dict):
+        why = (rec.get("why") or "").strip()
+    data["recommendation"] = {
+        "index": idx,
+        "name": wines[idx].get("name") or "",
+        "why": why or None,
+    }
+    bound = []
+    seen = {idx}
+    for item in alts_raw:
+        alt_idx = _winelist_alt_index(item, wines, readable)
+        if alt_idx is None or alt_idx in seen:
+            continue
+        seen.add(alt_idx)
+        bound.append(alt_idx)
+        if len(bound) == 3:
+            break
+    data["alternates"] = bound
+    return data
+
+
+def _winelist_rec_index(rec, wines, readable: set[int]) -> int | None:
+    if not wines:
+        return None
+    if isinstance(rec, dict):
+        idx = rec.get("index")
+        if isinstance(idx, int) and idx in readable:
+            return idx
+        name = (rec.get("name") or "").strip().lower()
+        if name:
+            for i in readable:
+                if (wines[i].get("name") or "").strip().lower() == name:
+                    return i
+    elif isinstance(rec, str) and rec.strip():
+        name = rec.strip().lower()
+        for i in readable:
+            if (wines[i].get("name") or "").strip().lower() == name:
+                return i
+    return None
+
+
+def _winelist_alt_index(item, wines, readable: set[int]) -> int | None:
+    if isinstance(item, int) and item in readable:
+        return item
+    if isinstance(item, dict):
+        return _winelist_rec_index(item, wines, readable)
+    if isinstance(item, str):
+        return _winelist_rec_index(item, wines, readable)
+    return None
+
+
+def drop_unreadable_winelist_rows(data: dict) -> dict:
+    """Keep a count, drop stub rows so Wrong indices stay on named bottles."""
+    data = data or {}
+    wines = data.get("wines") or []
+    kept = [w for w in wines if (w.get("legibility") or "") != "unreadable"]
+    data["wines"] = kept
+    return data
+
+
+def _loads_json_content(content: str):
+    content = (content or "").strip()
+    if content.startswith("```"):
+        content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    return json.loads(content)
 
 
 def build_text_reference_prompt(name: str, producer: str, vintage, target_currency: str, target_country: str = "") -> str:
@@ -853,7 +1171,42 @@ class GrokVisionAPI:
     def analyse_wine_list(self, photo_bytes: bytes, cellar_summary: str = "",
                           target_currency: str = "USD",
                           target_country: str = "") -> dict | None:
-        """Read a wine list photo and recommend from it against their cellar."""
+        """Read a wine list photo, then recommend from the identified wines.
+
+        Vision sees no taste profile. The pick is a short text-only call
+        afterwards so a Chenin on the shelf cannot become a Cabernet just
+        because they drink Cabernet at home.
+        """
+        data = self._read_wine_list_image(
+            photo_bytes, target_currency, target_country,
+        )
+        if not data:
+            return None
+        data = normalize_winelist_read(data)
+        wines = data.get("wines") or []
+        scene = data.get("scene") or "menu"
+        logger.info(
+            "Grok read %s wines (scene=%s unreadable=%s)",
+            len(wines), scene, data.get("unreadable_count") or 0,
+        )
+        for i, wine in enumerate(wines):
+            logger.info(
+                "Grok list-read #%s name=%r producer=%r legibility=%s "
+                "confidence=%s",
+                i + 1,
+                wine.get("name") or "",
+                wine.get("producer") or "",
+                wine.get("legibility"),
+                wine.get("confidence"),
+            )
+        drop_unreadable_winelist_rows(data)
+        rec = self.recommend_from_winelist(data, cellar_summary)
+        bind_winelist_recommendation(data, rec)
+        return data
+
+    def _read_wine_list_image(self, photo_bytes: bytes, target_currency: str,
+                              target_country: str) -> dict | None:
+        """Vision pass: transcribe visible text. No cellar, no pick."""
         b64_image = base64.b64encode(photo_bytes).decode("utf-8")
         payload = {
             "model": GROK_MODEL,
@@ -864,7 +1217,7 @@ class GrokVisionAPI:
                      "image_url": {"url": f"data:image/jpeg;base64,{b64_image}"}},
                     {"type": "text",
                      "text": build_winelist_prompt(
-                         cellar_summary, target_currency, target_country,
+                         target_currency, target_country,
                      )},
                 ],
             }],
@@ -883,21 +1236,90 @@ class GrokVisionAPI:
                 timeout=90,  # reading 20 wines takes longer than one label
             )
             resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"].strip()
-            if content.startswith("```"):
-                content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            data = json.loads(content)
-            scene = data.get("scene") or "menu"
-            logger.info(
-                f"Grok read {len(data.get('wines') or [])} wines "
-                f"(scene={scene})"
+            return _loads_json_content(
+                resp.json()["choices"][0]["message"]["content"],
             )
-            return data
         except requests.RequestException as e:
             logger.error(f"Grok wine-list request failed: {e}")
             return None
         except (json.JSONDecodeError, KeyError, IndexError) as e:
             logger.error(f"Failed to parse Grok wine-list response: {e}")
+            return None
+
+    def recommend_from_winelist(self, data: dict,
+                                cellar_summary: str = "") -> dict | None:
+        """Text-only pick from wines the vision pass already identified."""
+        readable = readable_winelist_entries(data)
+        if not readable:
+            return None
+        prompt = build_winelist_recommend_prompt(readable, cellar_summary)
+        payload = {
+            "model": WINELIST_RECOMMEND_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 512,
+            "temperature": 0.0,
+        }
+        try:
+            resp = requests.post(
+                f"{self.base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=WINELIST_RECOMMEND_TIMEOUT,
+            )
+            resp.raise_for_status()
+            rec = _loads_json_content(
+                resp.json()["choices"][0]["message"]["content"],
+            )
+            if not isinstance(rec, dict):
+                return None
+            pick = rec.get("recommendation") if isinstance(
+                rec.get("recommendation"), dict,
+            ) else rec
+            logger.info(
+                "Grok list-pick index=%s name=%r",
+                pick.get("index"), pick.get("name"),
+            )
+            return rec
+        except requests.RequestException as e:
+            logger.error(f"Grok wine-list recommend failed: {e}")
+            return None
+        except (json.JSONDecodeError, KeyError, IndexError, AttributeError) as e:
+            logger.error(f"Failed to parse Grok wine-list recommend: {e}")
+            return None
+
+    def pick_why(self, wine: dict, cellar_summary: str = "") -> str | None:
+        """One-sentence reason for a corrected pick. Empty on failure."""
+        prompt = build_winelist_pick_why_prompt(wine, cellar_summary)
+        payload = {
+            "model": WINELIST_RECOMMEND_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 180,
+            "temperature": 0.0,
+        }
+        try:
+            resp = requests.post(
+                f"{self.base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=WINELIST_PICK_WHY_TIMEOUT,
+            )
+            resp.raise_for_status()
+            data = _loads_json_content(
+                resp.json()["choices"][0]["message"]["content"],
+            )
+            why = (data.get("why") or "").strip() if isinstance(data, dict) else ""
+            return why or None
+        except requests.RequestException as e:
+            logger.error(f"Grok pick-why failed: {e}")
+            return None
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+            logger.error(f"Failed to parse Grok pick-why: {e}")
             return None
 
     def identify_wine_from_hint(self, hint: str, wrong_name: str = "",
