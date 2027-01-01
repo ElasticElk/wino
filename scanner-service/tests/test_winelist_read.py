@@ -16,9 +16,12 @@ from integrations.grok_vision import (
     GrokVisionAPI,
     WINELIST_MISSING_VISIBLE_CONFIDENCE,
     WINELIST_READABLE_CONFIDENCE,
+    _MAX_PHRASE_TOKENS,
+    _PHRASE_TO_CANON,
     _fold_visible,
     _loads_json_content,
     _normalize_winelist_pick,
+    _phrase_spans,
     bind_winelist_recommendation,
     build_winelist_prompt,
     build_winelist_recommend_prompt,
@@ -912,6 +915,9 @@ def test_sparkling_markers_set_sp():
         ("NORTHRIDGE CAP CLASSIQUE", "Cap Classique"),
         ("STONEKILN BRUT", "Brut"),
         ("STONEKILN CHAMPAGNE", "Champagne"),
+        ("NORTHRIDGE METHODE TRADITIONNELLE", "Méthode Traditionnelle"),
+        ("NORTHRIDGE METHODE TRADITIONNELLE", "Methode Traditionnelle"),
+        ("NORTHRIDGE TRADITIONAL METHOD", "Traditional Method"),
     ):
         wine = _assert_readable(visible, name, producer=NORTHRIDGE)
         assert wine["wine_type"] == "SP", name
@@ -1063,6 +1069,123 @@ def test_strip_tidies_trailing_separators():
     leftover = slash["wines"][0].get("name") or ""
     assert "/" not in leftover
     assert "riesling" not in leftover.casefold()
+
+
+def test_blanc_suffix_on_red_grape_is_white_and_keeps_wh():
+    for name, grape, visible in (
+        ("Shiraz Blanc", "Shiraz Blanc", "NORTHRIDGE SHIRAZ BLANC"),
+        ("Cinsault Blanc", "Cinsault Blanc", "NORTHRIDGE CINSAULT BLANC"),
+        ("Grenache Blanco", "Grenache Blanco", "NORTHRIDGE GRENACHE BLANCO"),
+    ):
+        assert wine_fields_consistent({
+            "name": name, "grape": grape, "wine_type": "WH",
+        }), name
+        assert not wine_fields_consistent({
+            "name": name, "grape": grape, "wine_type": "RE",
+        }), name
+        kept = reconcile_wine_type({
+            "name": name, "grape": grape, "wine_type": "WH",
+        })
+        assert kept["wine_type"] == "WH", name
+        wine = _assert_readable(visible, name, grape=grape)
+        assert wine["wine_type"] == "WH", name
+        stated = normalize_winelist_read({
+            "wines": [{
+                "name": name,
+                "producer": NORTHRIDGE,
+                "grape": grape,
+                "wine_type": "WH",
+                "visible_text": visible,
+                "confidence": 0.9,
+                "legibility": "readable",
+            }],
+        })
+        assert stated["wines"][0]["wine_type"] == "WH", name
+
+
+def test_producer_named_rose_does_not_hide_rose_in_the_name():
+    wine = _assert_readable(
+        "SUN ROSE GRENACHE ROSE", "Grenache Rosé",
+        producer="Sun Rose", grape="Grenache",
+    )
+    assert wine["wine_type"] == "RO"
+
+
+def test_generic_or_short_names_are_partial_unless_printed():
+    for name in ("Estate", "Wine", "CX", "2021"):
+        data = normalize_winelist_read({
+            "wines": [{
+                "name": name,
+                "producer": NORTHRIDGE,
+                "visible_text": "NORTHRIDGE",
+                "confidence": 0.9,
+                "legibility": "readable",
+            }],
+        })
+        wine = data["wines"][0]
+        assert wine["legibility"] == "partial", name
+    printed = _assert_readable("NORTHRIDGE ESTATE", "Estate")
+    assert printed["legibility"] == "readable"
+    _assert_readable("NORTHRIDGE", NORTHRIDGE, grape=None)
+
+
+def test_strip_keeps_capitals_and_accents_in_slashed_token():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Northridge Shiraz/Mourvèdre",
+            "producer": NORTHRIDGE,
+            "grape": "Shiraz/Mourvèdre",
+            "visible_text": "NORTHRIDGE SHIRAZ",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    assert wine["name"] == "Northridge Shiraz"
+    assert "mourv" not in (wine.get("name") or "").casefold()
+    assert wine["wine_type"] == "RE"
+
+
+def test_type_is_not_kept_from_a_stripped_grape():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Northridge Riesling",
+            "producer": NORTHRIDGE,
+            "grape": "Riesling",
+            "visible_text": "NORTHRIDGE",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    assert wine["legibility"] == "partial"
+    assert wine["wine_type"] is None
+    assert wine["grape"] is None
+
+
+def test_colombar_and_colombard_are_synonyms():
+    _assert_readable(
+        "NORTHRIDGE COLOMBAR", "Colombard", grape="Colombard",
+    )
+    _assert_readable(
+        "NORTHRIDGE COLOMBARD", "Colombar", grape="Colombar",
+    )
+
+
+def test_phrase_spans_cap_at_longest_vocab_phrase():
+    assert _MAX_PHRASE_TOKENS == max(
+        len(phrase.split()) for phrase in _PHRASE_TO_CANON
+    )
+    tokens = (
+        ["extra"] * 20
+        + ["shiraz", "mourvedre", "viognier"]
+        + ["extra"] * 20
+    )
+    spans = _phrase_spans(tokens)
+    assert any(
+        tokens[start:end] == ["shiraz", "mourvedre", "viognier"]
+        for start, end, _canon in spans
+    )
 
 
 def test_obvious_rose_typed_red_is_corrected_to_ro():

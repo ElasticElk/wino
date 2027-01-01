@@ -643,6 +643,7 @@ _RED_GRAPE_PAIRS = {
     ("petit", "verdot"),
 }
 _EITHER_GRAPE_WORDS = {"muscat", "moscato", "moscatel"}
+_WHITE_SUFFIXES = {"blanc", "blanco", "bianco", "blanca"}
 
 # Bare heads only count when a neighbouring word is not a conflicting
 # qualifier (cabernet franc is not Cabernet Sauvignon; pinot grigio is
@@ -684,6 +685,7 @@ _VOCAB_SYNONYMS = {
     "chardonnay": ("chard",),
     "chenin blanc": ("chenin",),
     "pinot noir": ("pinot",),
+    "colombard": ("colombar",),
     "cap classique": ("methode cap classique", "mcc"),
     "smv": (
         "shiraz mourvedre viognier", "syrah mourvedre viognier",
@@ -727,6 +729,10 @@ def _build_grape_style_vocab():
     add("champagne", _KIND_SPARKLING)
     add("cremant", _KIND_SPARKLING)
     add("cap classique", _KIND_SPARKLING, "methode cap classique", "mcc")
+    add(
+        "methode traditionnelle", _KIND_SPARKLING,
+        "traditional method",
+    )
     add("smv", _KIND_BLEND)
     add("gsm", _KIND_BLEND)
     add("bordeaux blend", _KIND_BLEND, "bordeaux")
@@ -747,6 +753,10 @@ def _build_grape_style_vocab():
 
 
 _GRAPE_STYLE_VOCAB, _VOCAB_KIND, _PHRASE_TO_CANON = _build_grape_style_vocab()
+_MAX_PHRASE_TOKENS = max(
+    (len(phrase.split()) for phrase in _PHRASE_TO_CANON),
+    default=1,
+)
 
 
 def grape_style_vocabulary() -> tuple[str, ...]:
@@ -755,10 +765,15 @@ def grape_style_vocabulary() -> tuple[str, ...]:
 
 
 def _phrase_spans(tokens: list[str]) -> list[tuple[int, int, str]]:
-    """Longest-first grape/style spans in a token list."""
+    """Longest-first grape/style spans in a token list.
+
+    Span length is capped at the longest vocabulary phrase so this is
+    linear in the token count.
+    """
     used = [False] * len(tokens)
     found = []
-    for n in range(len(tokens), 0, -1):
+    max_n = min(len(tokens), _MAX_PHRASE_TOKENS)
+    for n in range(max_n, 0, -1):
         for i in range(0, len(tokens) - n + 1):
             if any(used[i:i + n]):
                 continue
@@ -832,8 +847,9 @@ def _wine_colour_from_text(*parts: str) -> str | None:
     """'white', 'red', 'blend' or None (unknown / either, e.g. Muscat).
 
     Whole phrases from the shared vocabulary, longest first, so Cabernet
-    Blanc is not Cabernet. A red+white mix is a blend. Muscat on its own
-    is either colour — red Muscat is valid.
+    Blanc is not Cabernet. A grape followed by blanc/blanco/bianco/blanca
+    is white (Shiraz Blanc, Grenache Blanco). A red+white mix is a blend.
+    Muscat on its own is either colour — red Muscat is valid.
     """
     tokens = _fold_visible(" ".join(p or "" for p in parts)).split()
     if not tokens:
@@ -841,7 +857,11 @@ def _wine_colour_from_text(*parts: str) -> str | None:
     white = False
     red = False
     either = False
-    for _start, _end, canon in _phrase_spans(tokens):
+    for _start, end, canon in _phrase_spans(tokens):
+        suffix = tokens[end] if end < len(tokens) else ""
+        if suffix in _WHITE_SUFFIXES:
+            white = True
+            continue
         kind = _VOCAB_KIND.get(canon)
         if kind == _KIND_WHITE:
             white = True
@@ -863,16 +883,35 @@ def _wine_colour_from_text(*parts: str) -> str | None:
     return None
 
 
+def _tokens_without_producer_spans(
+    tokens: list[str], producer: str,
+) -> list[str]:
+    """Drop each contiguous producer span, not every matching word."""
+    prod = _fold_visible(producer).split()
+    if not prod:
+        return tokens
+    n = len(prod)
+    out = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i:i + n] == prod:
+            i += n
+            continue
+        out.append(tokens[i])
+        i += 1
+    return out
+
+
 def _style_type_from_text(*parts: str, producer: str = "") -> str | None:
     """RO from rose/blush; SP from MCC / Cap Classique / Brut / Champagne.
 
-    Marker words that belong to the producer (Champagne Hills) are ignored.
+    Marker spans that belong to the producer (Champagne Hills, Sun Rose)
+    are ignored; the same word elsewhere in the name still counts.
     """
-    prod = set(_fold_visible(producer).split())
-    tokens = [
-        tok for tok in _fold_visible(" ".join(p or "" for p in parts)).split()
-        if tok not in prod
-    ]
+    tokens = _tokens_without_producer_spans(
+        _fold_visible(" ".join(p or "" for p in parts)).split(),
+        producer,
+    )
     if not tokens:
         return None
     rose = False
@@ -952,6 +991,30 @@ def _name_identifying_words(name: str) -> list[str]:
     ]
 
 
+def _kept_original_token(raw: str, remain: list[str]) -> str:
+    """Keep original capitals/accents for the folded words in `remain`."""
+    if remain == _fold_visible(raw).split():
+        return raw.strip("-/")
+    kept = []
+    sep = ""
+    remain_i = 0
+    for seg in re.findall(r"[^\W_]+|\W+", raw):
+        folded = _fold_visible(seg)
+        if not folded:
+            if kept:
+                sep += seg
+            continue
+        if remain_i < len(remain) and folded == remain[remain_i]:
+            if kept:
+                kept.append(sep)
+            kept.append(seg)
+            remain_i += 1
+            sep = ""
+        else:
+            sep = ""
+    return "".join(kept).strip("-/")
+
+
 def _rebuild_name_without(name: str, drop: set[int]) -> str:
     """Rebuild `name` skipping folded-token indexes in `drop`. Tidies - and /."""
     fold_i = 0
@@ -967,12 +1030,9 @@ def _rebuild_name_without(name: str, drop: set[int]) -> str:
         fold_i += len(folded_words)
         if not remain:
             continue
-        if remain == folded_words:
-            cleaned = raw.strip("-/")
-            if cleaned:
-                kept.append(cleaned)
-        else:
-            kept.append(" ".join(remain))
+        cleaned = _kept_original_token(raw, remain)
+        if cleaned:
+            kept.append(cleaned)
     text = re.sub(r"[\s\-/]+", " ", " ".join(kept))
     return text.strip(" -/")
 
@@ -1019,10 +1079,15 @@ def _name_words_supported(name: str, visible: str) -> bool:
     if any(f" {word} " not in vis for word in identifying):
         return False
     tokens = _fold_visible(name).split()
-    for start, end, _canon in _phrase_spans(tokens):
+    spans = _phrase_spans(tokens)
+    for start, end, _canon in spans:
         if not _phrase_supported(" ".join(tokens[start:end]), visible):
             return False
-    return True
+    if identifying or spans:
+        return True
+    # Generic / very short / digit-only names identify the wine only when
+    # those words are actually printed (Estate, Wine, CX, 2021).
+    return bool(tokens) and all(f" {word} " in vis for word in tokens)
 
 
 def _year_in_visible(year, visible: str) -> bool:
@@ -1147,21 +1212,7 @@ def normalize_winelist_read(data: dict | None) -> dict:
                 "winelist row omitted visible_text name=%r producer=%r",
                 name, producer,
             )
-        if not wine["wine_type"]:
-            style = _style_type_from_text(
-                name, grape or "", visible, producer=producer,
-            )
-            if style:
-                wine["wine_type"] = style
-            else:
-                colour = _wine_colour_from_text(grape or "", name, visible)
-                if colour == "white":
-                    wine["wine_type"] = "WH"
-                elif colour == "red":
-                    wine["wine_type"] = "RE"
-        elif wine["wine_type"] == "RE":
-            if _style_type_from_text(name, producer=producer) == "RO":
-                wine["wine_type"] = "RO"
+        stated_type = wine["wine_type"]
         if visible:
             if wine["vintage"] is not None and not _year_in_visible(
                 wine["vintage"], visible,
@@ -1184,6 +1235,21 @@ def normalize_winelist_read(data: dict | None) -> dict:
                     cleaned = ""
                 name = cleaned
                 wine["name"] = name
+        if not stated_type:
+            style = _style_type_from_text(
+                name, grape or "", visible, producer=producer,
+            )
+            if style:
+                wine["wine_type"] = style
+            else:
+                colour = _wine_colour_from_text(grape or "", name, visible)
+                if colour == "white":
+                    wine["wine_type"] = "WH"
+                elif colour == "red":
+                    wine["wine_type"] = "RE"
+        elif stated_type == "RE":
+            if _style_type_from_text(name, producer=producer) == "RO":
+                wine["wine_type"] = "RO"
         inferred = _infer_legibility(
             name, producer, grape or "", appellation or "",
         )
