@@ -47,6 +47,34 @@ WINELIST_PICK_SCHEMA = _obj({
     "alternates": {"type": "array", "items": {"type": "integer"}},
 })
 
+_NULLABLE_STR = {"type": ["string", "null"]}
+WINELIST_WINE_SCHEMA = _obj({
+    "visible_text": {"type": "string"},
+    "legibility": {"type": "string", "enum": list(WINELIST_LEGIBILITIES)},
+    "confidence": {"type": "number"},
+    "name": _NULLABLE_STR,
+    "producer": _NULLABLE_STR,
+    "grape": _NULLABLE_STR,
+    "vintage": {"type": ["integer", "string", "null"]},
+    "wine_type": _NULLABLE_STR,
+    "region": _NULLABLE_STR,
+    "country": _NULLABLE_STR,
+    "appellation": _NULLABLE_STR,
+    "note": _NULLABLE_STR,
+    "detail": _NULLABLE_STR,
+    "list_price": {"type": ["number", "null"]},
+    "retail_price": {"type": ["number", "null"]},
+    "already_owned": {"type": "boolean"},
+})
+WINELIST_READ_SCHEMA = _obj({
+    "type": {"type": "string"},
+    "scene": {"type": "string", "enum": ["menu", "shelf", "bottles"]},
+    "wines": {"type": "array", "items": WINELIST_WINE_SCHEMA},
+    "unreadable_count": {"type": "integer"},
+    "currency": {"type": "string"},
+    "retail_currency": {"type": "string"},
+})
+
 # Italian and Australian labels are often set in capitals. A cellar entry is not.
 NAME_STYLE = (
     "Write name and producer the way a merchant would, in ordinary title case. "
@@ -428,6 +456,9 @@ ABSOLUTE RULES — identification:
   - grape is the grape printed on the label/tag/menu, else null.
   - wine_type may be inferred from a printed grape (Chenin Blanc → WH,
     Shiraz → RE) or from a clearly visible wine colour. Otherwise null.
+  - visible_text is required on every wine: every word you can actually
+    read from that bottle/row/tag. Use "" only when nothing can be read.
+    Never omit the field.
 
 legibility (required):
   "readable"   — producer + printed grape/cuvée/appellation, or a distinctive printed name
@@ -462,7 +493,7 @@ Return ONLY this JSON, no markdown:
   "scene": "bottles",
   "wines": [
     {{
-      "visible_text": "words actually readable, or null",
+      "visible_text": "every readable word; empty if none",
       "legibility": "readable",
       "confidence": 0.8,
       "name": null,
@@ -665,18 +696,23 @@ _SPARKLING_PHRASES = (
 )
 
 
-def _style_type_from_text(*parts: str) -> str | None:
+def _style_type_from_text(*parts: str, producer: str = "") -> str | None:
     """RO from rose/blush; SP from MCC / Cap Classique / Brut / Champagne.
 
-    Checked before grape-colour inference so 'Grenache Rosé' is not red.
+    Marker words that belong to the producer (Champagne Hills) are ignored.
+    Only used when the model omitted wine_type, so a stated WH/RE stands.
     """
     blob = _fold_visible(" ".join(p or "" for p in parts))
     if not blob:
         return None
-    tokens = set(blob.split())
-    if any(p in blob for p in _SPARKLING_PHRASES) or tokens & _SPARKLING_WORDS:
+    prod_tokens = set(_fold_visible(producer).split())
+    tokens = [t for t in blob.split() if t not in prod_tokens]
+    rest = " ".join(tokens)
+    if any(p in rest for p in _SPARKLING_PHRASES) or (
+        set(tokens) & _SPARKLING_WORDS
+    ):
         return "SP"
-    if tokens & _ROSE_MARKERS:
+    if set(tokens) & _ROSE_MARKERS:
         return "RO"
     return None
 
@@ -748,8 +784,11 @@ _GRAPE_ALIASES = {
     "chardonnay": ("chardonnay", "chard"),
     "chard": ("chardonnay", "chard"),
     "pinot noir": ("pinot noir", "pinot"),
+    "grenache blanc": ("grenache blanc", "garnacha blanca"),
     "merlot": ("merlot",),
     "pinotage": ("pinotage",),
+    "brut": ("brut",),
+    "champagne": ("champagne",),
     "cap classique": ("cap classique", "methode cap classique", "mcc"),
     "methode cap classique": (
         "cap classique", "methode cap classique", "mcc",
@@ -760,7 +799,19 @@ _GRAPE_ALIASES = {
 # First words that are too generic to count as a grape match on their own.
 _AMBIGUOUS_GRAPE_HEADS = {
     "cab", "cabernet", "sauvignon", "sauv", "sav", "pinot", "blanc",
-    "noir", "gris", "cap", "methode", "sb",
+    "noir", "gris", "cap", "methode", "sb", "grenache", "garnacha",
+}
+
+# Bare heads only count when a neighbouring word is not a conflicting
+# qualifier (cabernet franc is not Cabernet Sauvignon; pinot grigio is
+# not Pinot Noir). Unambiguous aliases (cab sauv, sb, pinot noir) skip this.
+_HEAD_CONFLICTS = {
+    "cabernet": {"franc", "blanc"},
+    "cab": {"franc", "blanc"},
+    "pinot": {"gris", "grigio", "blanc", "meunier"},
+    "sauvignon": {"cabernet"},
+    "grenache": {"blanc", "blanco"},
+    "garnacha": {"blanc", "blanca", "blanco"},
 }
 
 _NAME_STOP = {
@@ -808,15 +859,59 @@ def _grape_candidates(grape: str) -> set[str]:
     return {item for item in (candidates | extra) if item}
 
 
-def _grape_supported(grape: str, visible: str) -> bool:
-    """True when the grape (or a common alias / abbreviation) appears."""
-    if not grape or not visible:
+def _alias_unconflicted(alias: str, vis: str) -> bool:
+    """False when an ambiguous head sits next to a conflicting qualifier."""
+    padded = f" {vis} "
+    if f" {alias} " not in padded:
         return False
-    vis = f" {_fold_visible(visible)} "
-    for alias in _grape_candidates(grape):
-        if f" {alias} " in vis:
+    conflicts = _HEAD_CONFLICTS.get(alias)
+    if not conflicts:
+        return True
+    tokens = vis.split()
+    for i, tok in enumerate(tokens):
+        if tok != alias:
+            continue
+        prev = tokens[i - 1] if i else ""
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if prev not in conflicts and nxt not in conflicts:
             return True
     return False
+
+
+def _grape_supported(grape: str, visible: str) -> bool:
+    """True when the grape (or a common alias / abbreviation) appears.
+
+    Bare 'cabernet' / 'pinot' / 'sauvignon' / 'grenache' do not count when
+    a conflicting qualifier (franc, grigio, blanc, …) is next to them.
+    """
+    if not grape or not visible:
+        return False
+    vis = _fold_visible(visible)
+    for alias in _grape_candidates(grape):
+        if _alias_unconflicted(alias, vis):
+            return True
+    return False
+
+
+def _grape_phrases_in(name: str) -> list[str]:
+    """Longest grape/style phrases printed in a name, subsets dropped."""
+    folded = _fold_visible(name)
+    if not folded:
+        return []
+    blob = f" {folded} "
+    phrases = set(_GRAPE_ALIASES)
+    for aliases in _GRAPE_ALIASES.values():
+        phrases.update(aliases)
+    found = []
+    for phrase in sorted(phrases, key=len, reverse=True):
+        if len(phrase) < 3 and phrase not in {"sb"}:
+            continue
+        if phrase != folded and f" {phrase} " not in blob:
+            continue
+        if any(phrase == item or f" {phrase} " in f" {item} " for item in found):
+            continue
+        found.append(phrase)
+    return found
 
 
 def _name_identifying_words(name: str) -> list[str]:
@@ -830,23 +925,59 @@ def _name_identifying_words(name: str) -> list[str]:
     ]
 
 
-def _name_words_supported(name: str, visible: str) -> bool:
-    """True when identifying (non-grape, non-generic) name words appear.
+def _strip_unsupported_grape_from_name(name: str, visible: str) -> str:
+    """Drop grape words the transcription cannot support from the display name."""
+    unsupported = [
+        phrase for phrase in _grape_phrases_in(name)
+        if not _grape_supported(phrase, visible)
+    ]
+    if not unsupported:
+        return name
+    drop = set()
+    for phrase in unsupported:
+        drop.update(phrase.split())
+        for alias in _GRAPE_ALIASES.get(phrase, ()):
+            drop.update(alias.split())
+    kept = [
+        token for token in name.split()
+        if _fold_visible(token) not in drop
+    ]
+    return " ".join(kept).strip()
 
-    Grape abbreviations and synonyms (cab sauv, sb, shiraz/syrah, MCC, …)
-    count as the grape portion of a name. A grape-only name such as
-    'Cabernet Sauvignon' is supported when any of those aliases appear.
-    Invented cuvée words (Sunfall) still must appear literally.
+
+def _name_only_repeats_producer(name: str, producer: str) -> bool:
+    name_words = [
+        word for word in _fold_visible(name).split()
+        if word not in _NAME_STOP and not word.isdigit() and len(word) > 1
+    ]
+    if not name_words or not producer:
+        return False
+    prod = set(_fold_visible(producer).split())
+    return all(word in prod for word in name_words)
+
+
+def _name_words_supported(name: str, visible: str) -> bool:
+    """True when identifying words and grape words in the name are supported.
+
+    Grape abbreviations (cab sauv, sb, shiraz/syrah, MCC, …) count. A
+    grape-only name such as 'Cabernet Sauvignon' needs those aliases in
+    visible_text. Invented cuvée words (Sunfall) still must appear
+    literally. A name with neither identifying words nor a supported
+    grape is not supported — so 'Northridge Cabernet Sauvignon' against
+    'NORTHRIDGE' or a printed Chenin is not readable.
     """
     if not name:
         return True
     if not visible:
         return False
     identifying = _name_identifying_words(name)
-    if identifying:
-        vis = f" {_fold_visible(visible)} "
-        return all(f" {word} " in vis for word in identifying)
-    return _grape_supported(name, visible)
+    vis = f" {_fold_visible(visible)} "
+    if identifying and not all(f" {word} " in vis for word in identifying):
+        return False
+    phrases = _grape_phrases_in(name)
+    if phrases:
+        return all(_grape_supported(phrase, visible) for phrase in phrases)
+    return bool(identifying)
 
 
 def _year_in_visible(year, visible: str) -> bool:
@@ -913,17 +1044,18 @@ def normalize_winelist_read(data: dict | None) -> dict:
     """Clamp a vision list-read to visible fields. Drops a sneaked-in pick.
 
     Enforces no-invention against visible_text: a vintage year or grape that
-    is not in the transcription is nulled; a readable row whose identifying
-    (non-grape, non-generic) name words are missing from visible_text is
-    downgraded to partial. Grape abbreviations (cab sauv, sb, shiraz/syrah,
-    MCC, …) count as support for the grape portion of a name. Confidence
-    below WINELIST_READABLE_CONFIDENCE only downgrades when visible_text
-    does not strongly support the name. Missing visible_text is
-    conservative: readable only with producer + name and confidence at
-    least WINELIST_MISSING_VISIBLE_CONFIDENCE. Missing legibility is
-    inferred from what is actually filled, never assumed readable. A
-    missing vintage never forces partial. A top-level JSON array is
-    treated as the wines list.
+    is not in the transcription is nulled; grape words in the name must
+    also be supported (aliases/abbreviations count; a conflicting printed
+    grape fails). Identifying (non-grape) name words must appear.
+    Unsupported grape words are stripped from the displayed name so the
+    user never sees an unprinted grape. Confidence below
+    WINELIST_READABLE_CONFIDENCE only downgrades when visible_text does
+    not strongly support the name. Missing visible_text is conservative:
+    readable only with producer + name and confidence at least
+    WINELIST_MISSING_VISIBLE_CONFIDENCE, and a warning is logged. Missing
+    legibility is inferred from what is actually filled, never assumed
+    readable. A missing vintage never forces partial. A top-level JSON
+    array is treated as the wines list.
     """
     if isinstance(data, list):
         data = {"type": "winelist", "wines": data}
@@ -962,15 +1094,23 @@ def normalize_winelist_read(data: dict | None) -> dict:
         wine["wine_type"] = wt if wt in VALID_WINE_TYPES else None
         wine["vintage"] = _coerce_vintage(wine.get("vintage"))
         visible = wine.get("visible_text") or ""
-        style = _style_type_from_text(name, grape or "", visible)
-        if style and wine["wine_type"] in (None, "", "RE", "WH"):
-            wine["wine_type"] = style
-        elif not wine["wine_type"]:
-            colour = _wine_colour_from_text(grape or "", name, visible)
-            if colour == "white":
-                wine["wine_type"] = "WH"
-            elif colour == "red":
-                wine["wine_type"] = "RE"
+        if not visible:
+            logger.warning(
+                "winelist row omitted visible_text name=%r producer=%r",
+                name, producer,
+            )
+        if not wine["wine_type"]:
+            style = _style_type_from_text(
+                name, grape or "", visible, producer=producer,
+            )
+            if style:
+                wine["wine_type"] = style
+            else:
+                colour = _wine_colour_from_text(grape or "", name, visible)
+                if colour == "white":
+                    wine["wine_type"] = "WH"
+                elif colour == "red":
+                    wine["wine_type"] = "RE"
         if visible:
             if wine["vintage"] is not None and not _year_in_visible(
                 wine["vintage"], visible,
@@ -981,6 +1121,14 @@ def normalize_winelist_read(data: dict | None) -> dict:
                 if filled_name_from_grape:
                     name = appellation or ""
                     wine["name"] = name
+            cleaned = _strip_unsupported_grape_from_name(name, visible)
+            if cleaned != name and _name_only_repeats_producer(
+                cleaned, producer,
+            ):
+                cleaned = ""
+            if cleaned != name:
+                name = cleaned
+                wine["name"] = name
         inferred = _infer_legibility(
             name, producer, grape or "", appellation or "",
         )
@@ -1666,6 +1814,14 @@ class GrokVisionAPI:
             # A long list needs room for visible_text per row.
             "max_tokens": WINELIST_VISION_MAX_TOKENS,
             "temperature": 0.0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "winelist_read",
+                    "schema": WINELIST_READ_SCHEMA,
+                    "strict": True,
+                },
+            },
         }
         try:
             resp = requests.post(

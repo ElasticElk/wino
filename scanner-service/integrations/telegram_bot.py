@@ -1006,11 +1006,12 @@ def _parse_drink_by(val) -> str | None:
         return None
 
 
-def _as_money(value) -> float | None:
+def _as_money(value, *, clamp: bool = True) -> float | None:
     """A number we can store as Wine/StorageItem.price (max_digits=6).
 
-    Out of range is rejected, not clamped to 9999.99 — a misread 50,000
-    must not replace a shelf tag with 9,999.99.
+    Single-label paid prices clamp to 9999.99 (the column max). Wine-list
+    correction prices pass clamp=False so an out-of-range tag is rejected
+    instead of replacing the original shelf price with 9,999.99.
     """
     if isinstance(value, bool) or value is None:
         return None
@@ -1022,8 +1023,12 @@ def _as_money(value) -> float | None:
     if not isinstance(value, (int, float)):
         return None
     n = float(value)
-    if n < 0 or n > 9999.99:
+    if n < 0:
         return None
+    if n > 9999.99:
+        if not clamp:
+            return None
+        n = 9999.99
     return round(n, 2)
 
 
@@ -3006,7 +3011,7 @@ def list_entry_from_label(data: dict, currency: str = "") -> dict:
         "category": data.get("category") or "",
         "note": _clip(note, 110),
         "detail": _clip(detail, 400),
-        "list_price": _as_money(data.get("list_price")),
+        "list_price": _as_money(data.get("list_price"), clamp=False),
         "retail_price": retail if isinstance(retail, (int, float)) else None,
         "retail_currency": retail_currency or None,
         "already_owned": False,
@@ -3122,7 +3127,7 @@ def apply_winelist_correction(data: dict, index: int, entry: dict, old_name: str
 
 def _kept_list_price(data: dict, old: dict, entry: dict):
     """Keep the original slot price unless the new one matches currency and range."""
-    new_price = _as_money(entry.get("list_price"))
+    new_price = _as_money(entry.get("list_price"), clamp=False)
     old_price = old.get("list_price")
     old_cur = (
         (old.get("list_price_currency") or data.get("currency") or "")
@@ -10822,7 +10827,10 @@ class TelegramBotHandler:
         )
         banner = f"Updated #{pending['index'] + 1} to <b>{html.escape(new_label)}</b>."
         if not saved:
-            banner += "\nCouldn't save that to the cellar — the list here is still updated."
+            banner += (
+                "\nCouldn't save that list correction — "
+                "the list here is still updated."
+            )
         bot = update.get_bot()
         chat_id, _, _msg_id = pending["list_key"].partition(":")
         intent_id = list_entry.get("intent_id")

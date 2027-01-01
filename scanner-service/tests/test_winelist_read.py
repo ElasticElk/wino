@@ -4,6 +4,7 @@ Invented producers and wines only — nothing from a real cellar.
 """
 
 import json
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -106,6 +107,7 @@ def test_read_prompt_has_no_taste_and_nulls_unseen_fields():
     assert "two sentences" in prompt
     assert '"vintage": null' in prompt
     assert '"grape": null' in prompt
+    assert "visible_text is required" in prompt
     assert "legibility" in prompt
     assert "recommendation" not in prompt
     assert "they drink" not in prompt.lower()
@@ -862,9 +864,9 @@ def test_producer_plus_chenin_blanc_stays_readable():
     )
 
 
-def test_leze_matches_with_or_without_accent():
-    _assert_readable("COTEAUX LÉZE", "Léze", producer="Coteaux")
-    _assert_readable("COTEAUX LEZE", "Léze", producer="Coteaux")
+def test_accented_producer_name_matches_with_or_without_accent():
+    _assert_readable("COTEAUX NERIVE", "Nérive", producer="Coteaux")
+    _assert_readable("COTEAUX NÉRIVE", "Nérive", producer="Coteaux")
 
 
 def test_cap_classique_matches_mcc_abbreviation():
@@ -907,6 +909,149 @@ def test_sparkling_markers_set_sp():
     ):
         wine = _assert_readable(visible, name, producer=NORTHRIDGE)
         assert wine["wine_type"] == "SP", name
+
+
+def test_invented_grape_in_producer_plus_name_is_not_shown():
+    cases = (
+        ("NORTHRIDGE", "Northridge Cabernet Sauvignon", "Cabernet Sauvignon"),
+        ("NORTHRIDGE", "Northridge Chenin Blanc", "Chenin Blanc"),
+        ("NORTHRIDGE CHENIN BLANC", "Northridge Cabernet Sauvignon",
+         "Cabernet Sauvignon"),
+    )
+    for visible, name, grape in cases:
+        data = normalize_winelist_read({
+            "wines": [{
+                "name": name,
+                "producer": NORTHRIDGE,
+                "grape": grape,
+                "visible_text": visible,
+                "confidence": 0.9,
+                "legibility": "readable",
+            }],
+        })
+        wine = data["wines"][0]
+        shown = (wine.get("name") or "").casefold()
+        assert wine["legibility"] == "partial", visible
+        assert "cabernet" not in shown
+        assert "sauvignon" not in shown
+        if "CHENIN" not in visible:
+            assert "chenin" not in shown
+
+
+def test_producer_in_name_with_abbreviated_grape_stays_readable():
+    wine = _assert_readable(
+        "NORTHRIDGE CAB SAUV", "Northridge Cabernet Sauvignon",
+        grape="Cabernet Sauvignon",
+    )
+    assert wine["grape"] == "Cabernet Sauvignon"
+    assert "Cabernet" in wine["name"]
+    _assert_readable(
+        "NORTHRIDGE CHENIN BLANC", "Northridge Chenin Blanc",
+        grape="Chenin Blanc",
+    )
+
+
+def test_cabernet_franc_does_not_count_as_cabernet_sauvignon():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Cabernet Sauvignon",
+            "producer": "Harbor Light",
+            "grape": "Cabernet Sauvignon",
+            "visible_text": "HARBOR CABERNET FRANC",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    assert wine["grape"] != "Cabernet Sauvignon"
+    assert "sauvignon" not in (wine.get("name") or "").casefold()
+    assert wine["legibility"] == "partial"
+
+
+def test_pinot_grigio_does_not_count_as_pinot_noir():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Pinot Noir",
+            "producer": "Harbor Light",
+            "grape": "Pinot Noir",
+            "visible_text": "HARBOR PINOT GRIGIO",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    assert wine["legibility"] == "partial"
+    assert "noir" not in (wine.get("name") or "").casefold()
+
+
+def test_sauvignon_in_cabernet_sauvignon_is_not_sauvignon_blanc():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Sauvignon Blanc",
+            "producer": NORTHRIDGE,
+            "grape": "Sauvignon Blanc",
+            "visible_text": "NORTHRIDGE CABERNET SAUVIGNON",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    assert wine["legibility"] == "partial"
+    assert wine["grape"] != "Sauvignon Blanc"
+
+
+def test_grenache_blanc_does_not_count_as_red_grenache():
+    data = normalize_winelist_read({
+        "wines": [{
+            "name": "Grenache",
+            "producer": "Harbor Light",
+            "grape": "Grenache",
+            "visible_text": "HARBOR GRENACHE BLANC",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    wine = data["wines"][0]
+    assert wine["grape"] != "Grenache"
+    assert wine["legibility"] == "partial"
+
+
+def test_stated_white_is_not_overridden_by_producer_or_name_sparkling_words():
+    hills = normalize_winelist_read({
+        "wines": [{
+            "name": "Chardonnay",
+            "producer": "Champagne Hills",
+            "grape": "Chardonnay",
+            "wine_type": "WH",
+            "visible_text": "CHAMPAGNE HILLS CHARDONNAY",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    assert hills["wines"][0]["wine_type"] == "WH"
+    brut = normalize_winelist_read({
+        "wines": [{
+            "name": "Brut Chenin",
+            "producer": NORTHRIDGE,
+            "grape": "Chenin Blanc",
+            "wine_type": "WH",
+            "visible_text": "NORTHRIDGE BRUT CHENIN",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    assert brut["wines"][0]["wine_type"] == "WH"
+    inferred = normalize_winelist_read({
+        "wines": [{
+            "name": "Chardonnay",
+            "producer": "Champagne Hills",
+            "grape": "Chardonnay",
+            "visible_text": "CHAMPAGNE HILLS CHARDONNAY",
+            "confidence": 0.9,
+            "legibility": "readable",
+        }],
+    })
+    assert inferred["wines"][0]["wine_type"] == "WH"
 
 
 def test_low_confidence_with_matching_text_stays_readable():
@@ -1131,7 +1276,12 @@ def test_pick_uses_json_schema():
     schema = post.call_args_list[1].kwargs["json"]["response_format"]["json_schema"]
     assert schema["name"] == "winelist_pick"
     assert schema["strict"] is True
-    assert post.call_args_list[0].kwargs["json"]["max_tokens"] == 8192
+    vision = post.call_args_list[0].kwargs["json"]
+    assert vision["max_tokens"] == 8192
+    read_schema = vision["response_format"]["json_schema"]
+    assert read_schema["name"] == "winelist_read"
+    assert read_schema["strict"] is True
+    assert "visible_text" in read_schema["schema"]["properties"]["wines"]["items"]["properties"]
 
 
 def test_truncated_vision_still_returns_parsed_rows():
@@ -1490,7 +1640,8 @@ async def test_matching_correction_cancel_clears_pending():
 
 
 def test_out_of_range_correction_price_is_rejected():
-    assert _as_money(50000) is None
+    assert _as_money(50000) == 9999.99
+    assert _as_money(50000, clamp=False) is None
     assert _as_money(9999.99) == 9999.99
     data = {
         "wines": [_readable(OLD_WALL)],
@@ -1550,6 +1701,20 @@ def test_top_level_json_array_is_treated_as_the_wines_list():
         read = GrokVisionAPI("k").analyse_wine_list(b"jpeg")
     assert read["wines"][0]["legibility"] == "readable"
     assert read["recommendation"]["index"] == 0
+
+
+def test_omitted_visible_text_logs_a_warning(caplog):
+    with caplog.at_level(logging.WARNING, logger="integrations.grok_vision"):
+        normalize_winelist_read({
+            "wines": [{
+                "name": "Chenin Blanc",
+                "producer": NORTHRIDGE,
+                "grape": "Chenin Blanc",
+                "confidence": 0.9,
+                "legibility": "readable",
+            }],
+        })
+    assert "omitted visible_text" in caplog.text
 
 
 def test_missing_visible_text_is_readable_only_with_high_confidence():
